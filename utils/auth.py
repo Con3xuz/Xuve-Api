@@ -85,3 +85,11 @@ def _require_active(user: dict) -> None:
     """Rechaza cuentas que no estén activas (suspendidas / inactivas)."""
     if user.get("status", "active") != "active":
         raise HTTPException(status_code=403, detail="Cuenta no activa")
+
+
+async def get_current_user_optional(request: Request) -> dict | None:
+    """Retorna el usuario si el token es válido, o None si no está autenticado."""
+    try:
+        return await get_current_user(request)
+    except HTTPException:
+        return None

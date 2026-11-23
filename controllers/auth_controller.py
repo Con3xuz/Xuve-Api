@@ -36,19 +36,36 @@ from utils.ratelimit import limiter
 
 @limiter.limit("5/minute")
 async def register(request: Request, user_data: UserCreate):
-    existing = await UserModel.find_one({"email": user_data.email}, {"_id": 0})
-    if existing:
-        raise HTTPException(status_code=400, detail="Email already registered")
-
-    # SEGURIDAD: el registro NUNCA asigna un rol de socio/admin directamente.
-    # El rol efectivo nace siempre como "user"; si el cliente pide otro rol válido
-    # (p.ej. socio_conductor) se guarda como `pending_role` (intención) para que el
-    # frontend enrute a KYC. El rol solo se eleva tras aprobación de KYC.
+    # SEGURIDAD: Solo se permite registro como cliente o conductor (Enfoque Uber).
     requested = (user_data.role or SELF_REGISTRABLE_ROLE).strip()
+    if requested not in (SELF_REGISTRABLE_ROLE, "socio_conductor"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "ROLE_NOT_PERMITTED",
+                "message": "Por ahora solo está permitido registrarse como Cliente o Conductor.",
+            },
+        )
     if requested in PRIVILEGED_ROLES:
         raise HTTPException(
-            status_code=403, detail="No puedes registrarte con ese rol"
+            status_code=403,
+            detail={
+                "code": "ROLE_NOT_ALLOWED",
+                "message": "No puedes registrarte con ese rol",
+            },
         )
+
+    email = user_data.email.lower().strip()
+    existing = await UserModel.find_one({"email": email}, {"_id": 0})
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "EMAIL_ALREADY_REGISTERED",
+                "message": "Este correo electrónico ya se encuentra registrado",
+            },
+        )
+
     pending_role = (
         requested
         if requested != SELF_REGISTRABLE_ROLE and requested in VALID_ROLES
@@ -58,10 +75,10 @@ async def register(request: Request, user_data: UserCreate):
     user_id = f"user_{uuid.uuid4().hex[:12]}"
     user_doc = {
         "user_id": user_id,
-        "email": user_data.email,
+        "email": email,
         "password": hash_password(user_data.password),
-        "name": user_data.name,
-        "phone": user_data.phone,
+        "name": user_data.name.strip(),
+        "phone": (user_data.phone or "").strip() or None,
         "role": SELF_REGISTRABLE_ROLE,
         # Ningún usuario nace verificado: el KYC arranca en "pending" y solo lo
         # eleva la aprobación de KYC.
@@ -76,10 +93,10 @@ async def register(request: Request, user_data: UserCreate):
     await UserModel.insert_one(user_doc)
 
     # Genera y envía el código de verificación de email (best-effort).
-    await _issue_verification_code(user_data.email)
+    await _issue_verification_code(email)
 
     # Correo de bienvenida (best-effort: no debe romper el registro si SMTP falla).
-    await send_welcome_email(user_data.email, user_data.name)
+    await send_welcome_email(email, user_data.name)
 
     token = create_token(user_id, user_doc["role"])
     del user_doc["password"]
@@ -113,48 +130,64 @@ def _expired(iso_ts: str) -> bool:
 
 async def _issue_verification_code(email: str) -> str:
     """Crea (o reemplaza) el código de verificación de un email y lo envía."""
+    email_norm = email.lower().strip()
     code = f"{secrets.randbelow(10**6):06d}"
     expires_at = (_now() + timedelta(minutes=VERIFICATION_TTL_MINUTES)).isoformat()
     # Un único código vigente por email: borra los anteriores.
-    await EmailVerificationModel.delete_many({"email": email})
+    await EmailVerificationModel.delete_many({"email": email_norm})
     await EmailVerificationModel.insert_one(
         {
-            "email": email,
+            "email": email_norm,
             "code": code,
             "expires_at": expires_at,
             "created_at": _now().isoformat(),
         }
     )
-    await send_verification_email(email, code)
+    await send_verification_email(email_norm, code)
     return code
 
 
 @limiter.limit("5/minute")
 async def verify_email(request: Request, data: VerifyEmail):
     """Valida el código de verificación y marca el email como verificado."""
+    email = data.email.lower().strip()
+    code = data.code.strip()
     record = await EmailVerificationModel.find_one(
-        {"email": data.email, "code": data.code}, {"_id": 0}
+        {"email": email, "code": code}, {"_id": 0}
     )
     if not record:
-        raise HTTPException(status_code=400, detail="Código inválido")
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_CODE",
+                "message": "Código de verificación inválido",
+            },
+        )
     if _expired(record.get("expires_at", "")):
-        await EmailVerificationModel.delete_many({"email": data.email})
-        raise HTTPException(status_code=400, detail="Código expirado")
+        await EmailVerificationModel.delete_many({"email": email})
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "CODE_EXPIRED",
+                "message": "El código de verificación ha expirado",
+            },
+        )
 
     await UserModel.update_one(
-        {"email": data.email}, {"$set": {"email_verified": True}}
+        {"email": email}, {"$set": {"email_verified": True}}
     )
-    await EmailVerificationModel.delete_many({"email": data.email})
-    return {"message": "Email verificado", "email_verified": True}
+    await EmailVerificationModel.delete_many({"email": email})
+    return {"message": "Email verificado correctamente", "email_verified": True}
 
 
 @limiter.limit("3/minute")
 async def resend_verification(request: Request, data: ResendVerification):
     """Reenvía un código de verificación si el usuario existe y no está verificado."""
-    user = await UserModel.find_one({"email": data.email}, {"_id": 0})
+    email = data.email.lower().strip()
+    user = await UserModel.find_one({"email": email}, {"_id": 0})
     # No revelar si el email existe: respuesta uniforme.
     if user and not user.get("email_verified", False):
-        await _issue_verification_code(data.email)
+        await _issue_verification_code(email)
     return {"message": "Si el email existe y no está verificado, se envió un código."}
 
 
@@ -164,15 +197,16 @@ async def resend_verification(request: Request, data: ResendVerification):
 @limiter.limit("3/minute")
 async def forgot_password(request: Request, data: ForgotPassword):
     """Genera un token de reset y lo envía por correo. No revela si el email existe."""
-    user = await UserModel.find_one({"email": data.email}, {"_id": 0})
+    email = data.email.lower().strip()
+    user = await UserModel.find_one({"email": email}, {"_id": 0})
     if user:
         token = secrets.token_urlsafe(32)
         expires_at = (_now() + timedelta(minutes=RESET_TTL_MINUTES)).isoformat()
         # Invalida tokens anteriores del mismo email.
-        await PasswordResetModel.delete_many({"email": data.email})
+        await PasswordResetModel.delete_many({"email": email})
         await PasswordResetModel.insert_one(
             {
-                "email": data.email,
+                "email": email,
                 "token": token,
                 "used": False,
                 "expires_at": expires_at,
@@ -181,27 +215,40 @@ async def forgot_password(request: Request, data: ForgotPassword):
         )
         base = os.environ.get("FRONTEND_BASE_URL", "https://app.xuve.net").rstrip("/")
         reset_link = f"{base}/reset-password?token={token}"
-        await send_password_reset_email(data.email, reset_link)
+        await send_password_reset_email(email, reset_link)
     return {"message": "Si el email existe, se envió un enlace de recuperación."}
 
 
 @limiter.limit("5/minute")
 async def reset_password(request: Request, data: ResetPassword):
     """Valida el token y actualiza la contraseña. El token es de un solo uso."""
-    record = await PasswordResetModel.find_one({"token": data.token}, {"_id": 0})
+    token = data.token.strip()
+    record = await PasswordResetModel.find_one({"token": token}, {"_id": 0})
     if not record or record.get("used", False):
-        raise HTTPException(status_code=400, detail="Token inválido o ya utilizado")
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_RESET_TOKEN",
+                "message": "Token inválido o ya utilizado",
+            },
+        )
     if _expired(record.get("expires_at", "")):
-        await PasswordResetModel.delete_many({"token": data.token})
-        raise HTTPException(status_code=400, detail="Token expirado")
+        await PasswordResetModel.delete_many({"token": token})
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "EXPIRED_RESET_TOKEN",
+                "message": "El enlace de recuperación ha expirado",
+            },
+        )
 
-    email = record["email"]
+    email = record["email"].lower().strip()
     user = await UserModel.find_one({"email": email}, {"_id": 0})
     # Cambia el hash e invalida TODOS los JWT existentes (token_version++).
     await UserModel.update_one(
         {"email": email},
         {
-            "$set": {"password": hash_password(data.password)},
+            "$set": {"password": hash_password(data.new_password)},
             "$inc": {"token_version": 1},
         },
     )
@@ -215,15 +262,33 @@ async def reset_password(request: Request, data: ResetPassword):
 
 @limiter.limit("5/minute")
 async def login(request: Request, credentials: UserLogin, response: Response):
-    user = await UserModel.find_one({"email": credentials.email}, {"_id": 0})
+    user = await UserModel.find_one({"email": credentials.email.lower().strip()}, {"_id": 0})
     if not user:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "USER_NOT_FOUND",
+                "message": "No existe una cuenta registrada con este correo electrónico",
+            },
+        )
 
     if not verify_password(credentials.password, user.get("password", "")):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "INVALID_PASSWORD",
+                "message": "La contraseña ingresada es incorrecta",
+            },
+        )
 
     if user.get("status", "active") != "active":
-        raise HTTPException(status_code=403, detail="Cuenta no activa")
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "ACCOUNT_INACTIVE",
+                "message": "Tu cuenta se encuentra inactiva o suspendida. Contacta a soporte.",
+            },
+        )
 
     token = create_token(
         user["user_id"], user["role"], user.get("token_version", 0)
@@ -275,38 +340,74 @@ async def google_session(request: Request, response: Response):
     if not GOOGLE_OAUTH_CLIENT_ID:
         raise HTTPException(
             status_code=503,
-            detail="Login con Google no configurado (falta GOOGLE_OAUTH_CLIENT_ID).",
+            detail={
+                "code": "GOOGLE_AUTH_UNAVAILABLE",
+                "message": "Login con Google no configurado (falta GOOGLE_OAUTH_CLIENT_ID)",
+            },
         )
 
     body = await request.json()
     # El cliente envía el ID token de Google (Google Sign-In). Aceptamos ambos nombres.
     id_token = body.get("id_token") or body.get("credential")
     if not id_token:
-        raise HTTPException(status_code=400, detail="id_token requerido")
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "MISSING_ID_TOKEN",
+                "message": "El token de Google es requerido",
+            },
+        )
 
     # Verificación oficial (no bloquea el event loop: corre en un hilo).
     try:
         claims = await asyncio.to_thread(_verify_google_id_token, id_token)
     except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Token de Google inválido")
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "INVALID_GOOGLE_TOKEN",
+                "message": "Token de Google inválido o expirado",
+            },
+        )
 
     # Defensa en profundidad: emisor de Google y email verificado por Google.
     if claims.get("iss") not in GOOGLE_ISSUERS:
-        raise HTTPException(status_code=401, detail="Emisor de token no válido")
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "INVALID_ISSUER",
+                "message": "Emisor de token de Google no válido",
+            },
+        )
     if not claims.get("email") or not claims.get("email_verified", False):
-        raise HTTPException(status_code=401, detail="Email de Google no verificado")
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "EMAIL_NOT_VERIFIED",
+                "message": "El correo de Google no está verificado",
+            },
+        )
 
-    email = claims["email"]
+    email = claims["email"].lower().strip()
     google_sub = claims.get("sub")  # identificador estable de Google
 
     # Busca o crea el usuario.
     user = await UserModel.find_one({"email": email}, {"_id": 0})
+    if user and user.get("status", "active") != "active":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "ACCOUNT_INACTIVE",
+                "message": "Tu cuenta se encuentra inactiva o suspendida. Contacta a soporte.",
+            },
+        )
+
     if not user:
         user_id = f"user_{uuid.uuid4().hex[:12]}"
         user_doc = {
             "user_id": user_id,
             "email": email,
-            "name": claims.get("name", ""),
+            "name": claims.get("name", "").strip(),
             "picture": claims.get("picture", ""),
             "phone": "",
             "role": "user",

@@ -72,6 +72,7 @@ from routes.payment_routes import router as payment_router  # Suscripción SaaS 
 from routes.payment_method_routes import (
     router as payment_method_router,
 )  # KYC progresivo: titularidad de métodos de pago (xuve-kyc-service)
+from routes.ws_routes import router as ws_router  # WebSockets tiempo real (chat, viajes, GPS)
 
 # Configure logging
 logging.basicConfig(
@@ -86,55 +87,72 @@ app = FastAPI(title="Xuve SuperApp API", version="2.0")
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)
 
-# Include all routers under /api prefix
+# Include core routers for Uber Loop (Auth, Rides, Drivers, Geo, Chat, WS, Wallet)
 app.include_router(auth_router, prefix="/api")
-app.include_router(wallet_router, prefix="/api")
-app.include_router(exchange_router, prefix="/api")
+app.include_router(user_router, prefix="/api")
 app.include_router(socio_router, prefix="/api")
+app.include_router(driver_router, prefix="/api")
 app.include_router(service_router, prefix="/api")
 app.include_router(ratings_router, prefix="/api")
 app.include_router(sos_router, prefix="/api")
-app.include_router(market_router, prefix="/api")
-app.include_router(rent_router, prefix="/api")
-app.include_router(driver_router, prefix="/api")
-app.include_router(admin_router, prefix="/api")
-app.include_router(routes_router, prefix="/api")
-app.include_router(user_router, prefix="/api")
-app.include_router(seed_router, prefix="/api")
-app.include_router(upload_router, prefix="/api")
-app.include_router(uploads_router, prefix="/api")  # Static file serving
-app.include_router(carga_router, prefix="/api")  # Carga Pesada
-app.include_router(line_router, prefix="/api")  # B2B Líneas de Transporte Interurbano
-app.include_router(
-    rutas_urbanas_router, prefix="/api"
-)  # Rutas Urbanas (legacy line_admin)
-app.include_router(
-    urban_line_router, prefix="/api"
-)  # Líneas de Transporte Urbano (nuevo rol)
-app.include_router(comercial_category_router, prefix="/api")  # Categorías Comercios
-app.include_router(comercial_orders_router, prefix="/api")  # Pedidos Comercial
-app.include_router(kyc_router, prefix="/api")  # KYC Modular
-app.include_router(chat_router, prefix="/api")  # Chat Operativo
-app.include_router(notification_router, prefix="/api")  # Notificaciones
-app.include_router(subscription_router, prefix="/api")  # Sistema de Suscripción Diaria
-app.include_router(product_router, prefix="/api")  # Gestión de Productos
-app.include_router(prescription_router, prefix="/api")  # Recetas Médicas
-app.include_router(interurbano_router, prefix="/api")  # Transporte Interurbano
-app.include_router(geo_router, prefix="/api")  # Proxy Google Maps (server-side key)
-app.include_router(payment_router, prefix="/api")  # Suscripción SaaS $1/día
-# Métodos de pago con validación de titularidad (KYC progresivo). Se monta bajo
-# /api/v1 según el contrato con la app móvil: /api/v1/user/payment-methods
+app.include_router(geo_router, prefix="/api")  # Proxy Google Maps (Directions, Quote, Autocomplete)
+app.include_router(chat_router, prefix="/api")  # In-ride chat
+app.include_router(ws_router, prefix="/api")    # WebSockets tiempo real (viajes, telemetría GPS, chat)
+app.include_router(notification_router, prefix="/api")
+app.include_router(wallet_router, prefix="/api")
+app.include_router(exchange_router, prefix="/api")
+app.include_router(subscription_router, prefix="/api")  # Suscripción diaria del conductor
+app.include_router(payment_router, prefix="/api")
 app.include_router(payment_method_router, prefix="/api/v1")
+app.include_router(kyc_router, prefix="/api")
+app.include_router(admin_router, prefix="/api")
+app.include_router(upload_router, prefix="/api")
+app.include_router(uploads_router, prefix="/api")
+app.include_router(seed_router, prefix="/api")
+
+# ==============================================================================
+# MODULOS BLOQUEADOS TEMPORALMENTE (ENFOQUE EXCLUSIVO: UBER / TRANSPORTE URBANO)
+# ==============================================================================
+# app.include_router(market_router, prefix="/api")                # Marketplace comercios
+# app.include_router(comercial_category_router, prefix="/api")   # Categorías comercio
+# app.include_router(comercial_orders_router, prefix="/api")     # Pedidos restaurante/tienda
+# app.include_router(product_router, prefix="/api")              # Catálogo de productos
+# app.include_router(rent_router, prefix="/api")                 # Rent a Car
+# app.include_router(carga_router, prefix="/api")                # Carga Pesada
+# app.include_router(prescription_router, prefix="/api")         # Recetas Médicas
+# app.include_router(line_router, prefix="/api")                 # Líneas B2B interurbanas
+# app.include_router(interurbano_router, prefix="/api")          # Transporte Interurbano
+# app.include_router(rutas_urbanas_router, prefix="/api")        # Rutas Autobuses urbanos
+# app.include_router(urban_line_router, prefix="/api")           # Líneas transporte masivo
+# app.include_router(routes_router, prefix="/api")               # Rutas fijas legacy
+# ==============================================================================
 
 
 # Root endpoint
 @app.get("/api/")
 async def root():
     return {
-        "message": "Xuve SuperApp API v2.0 - Beta Estructural",
+        "message": "Xuve SuperApp API v2.0 - Modo Enfoque Uber (Transporte y Conductores)",
         "status": "online",
         "roles": VALID_ROLES,
-        "architecture": "Modular (FastAPI Best Practices)",
+        "mode": "uber_focus",
+        "active_modules": [
+            "auth",
+            "transport_rides",
+            "driver_onboarding",
+            "geo_routing",
+            "chat_realtime",
+            "websockets",
+            "wallet_subscriptions",
+        ],
+        "blocked_modules": [
+            "market_commerce",
+            "carga_pesada",
+            "rent_a_car",
+            "rutas_urbanas",
+            "interurbano",
+            "prescriptions",
+        ],
     }
 
 
@@ -145,14 +163,19 @@ async def health_check():
 
 
 # CORS Middleware
+raw_origins = [
+    origin.strip()
+    for origin in os.environ.get("CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+for dev_o in ["http://localhost:8081", "http://127.0.0.1:8081", "http://localhost:8082", "http://localhost:19006", "http://localhost:3000"]:
+    if dev_o not in raw_origins:
+        raw_origins.append(dev_o)
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=[
-        origin.strip()
-        for origin in os.environ.get("CORS_ORIGINS", "").split(",")
-        if origin.strip()
-    ],
+    allow_origins=raw_origins if raw_origins else ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )

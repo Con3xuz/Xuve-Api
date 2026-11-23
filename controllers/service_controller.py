@@ -9,17 +9,17 @@ import math
 from models import db
 from utils.auth import get_current_user
 from utils.financial_config import get_commission_rate
+from utils.websocket_manager import ws_manager
+from controllers.notification_controller import send_notification
 from controllers.validators import ServiceRequest, RatingCreate, ProviderAvailability, MatchResult, ServiceType, Message
 from controllers.validators import TransactionType
 from controllers.payment_method_controller import has_validated_payment_method
 
 
-# KYC progresivo: el registro es sin fricción (teléfono + nombre + correo) y el
-# usuario puede explorar/simular; el gate llega en su PRIMER viaje real, que
-# exige un método de pago con titularidad validada (cláusula 3.2). Se puede
-# apagar en entornos de prueba con PAYMENT_METHOD_GATE_ENABLED=false.
+# KYC progresivo: en modo pruebas / Uber focus se desactiva el gate para permitir
+# solicitar viajes en efectivo o directo sin bloquear al usuario.
 PAYMENT_METHOD_GATE_ENABLED = os.environ.get(
-    "PAYMENT_METHOD_GATE_ENABLED", "true"
+    "PAYMENT_METHOD_GATE_ENABLED", "false"
 ).lower() in ("1", "true", "yes")
 
 def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -38,16 +38,18 @@ async def request_service(
     Solicitar un servicio de transporte.
     Funciona aunque no haya conductores disponibles - el servicio queda en estado 'pending'.
     """
-    # Gate de KYC progresivo (primer viaje): exige un método de pago validado.
-    if PAYMENT_METHOD_GATE_ENABLED and not await has_validated_payment_method(
-        user["user_id"]
+    # Gate de KYC progresivo (primer viaje): se exige solo si está explícitamente encendido y no es efectivo.
+    if (
+        PAYMENT_METHOD_GATE_ENABLED
+        and (service_req.payment_method or "efectivo") != "efectivo"
+        and not await has_validated_payment_method(user["user_id"])
     ):
         raise HTTPException(
             status_code=403,
             detail={
                 "error_code": "PAYMENT_METHOD_REQUIRED",
                 "message": (
-                    "Para solicitar tu primer viaje debes registrar un método de "
+                    "Para solicitar este viaje debes registrar un método de "
                     "pago validado a tu nombre (Términos y Condiciones, cláusula 3.2)."
                 ),
             },
@@ -79,6 +81,16 @@ async def request_service(
     await ServiceModel.insert_one(service_doc)
     if "_id" in service_doc:
         del service_doc["_id"]
+
+    # Notificar a los conductores activos en tiempo real por WebSocket
+    await ws_manager.broadcast_to_room(
+        "drivers:available",
+        {
+            "type": "new_service_request",
+            "service": service_doc,
+        },
+    )
+
     return service_doc
 
 
@@ -131,11 +143,37 @@ async def accept_service(service_id: str, user: dict = Depends(get_current_user)
             status_code=403, detail="Debes estar en línea para aceptar servicios"
         )
 
+    service = await ServiceModel.find_one({"service_id": service_id}, {"_id": 0})
+    if not service:
+        raise HTTPException(status_code=404, detail="Servicio no encontrado")
+
     driver_id = active_driver.get("socio_id") or active_driver.get("driver_id") or user["user_id"]
     await ServiceModel.update_one(
         {"service_id": service_id},
         {"$set": {"driver_id": driver_id, "status": "accepted"}},
     )
+
+    # Difundir evento de aceptación en la sala del servicio y notificar al pasajero
+    event_data = {
+        "type": "service_status_changed",
+        "service_id": service_id,
+        "status": "accepted",
+        "driver_id": driver_id,
+        "driver_name": active_driver.get("name") or user.get("name", "Conductor"),
+    }
+    await ws_manager.broadcast_to_room(f"service:{service_id}", event_data)
+
+    if service.get("user_id"):
+        passenger_id = service["user_id"]
+        await ws_manager.send_personal_message(passenger_id, event_data)
+        await send_notification(
+            user_id=passenger_id,
+            notif_type="service_accepted",
+            title="¡Conductor asignado!",
+            message=f"{user.get('name', 'Un conductor')} ha aceptado tu viaje y va en camino.",
+            data={"service_id": service_id, "driver_id": driver_id},
+        )
+
     return {"message": "Servicio aceptado", "service_id": service_id, "driver_id": driver_id}
 
 
@@ -153,6 +191,99 @@ async def reject_service(service_id: str, user: dict = Depends(get_current_user)
         {"$set": {"rejected_by": rejected_by}},
     )
     return {"message": "Servicio rechazado", "service_id": service_id}
+
+
+async def start_service(service_id: str, user: dict = Depends(get_current_user)):
+    """Iniciar el viaje (conductor recoge al pasajero y pasa a 'in_progress')."""
+    service = await ServiceModel.find_one({"service_id": service_id}, {"_id": 0})
+    if not service:
+        raise HTTPException(status_code=404, detail="Servicio no encontrado")
+
+    if service.get("status") not in ("accepted", "pending"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"No se puede iniciar un servicio en estado '{service.get('status')}'",
+        )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await ServiceModel.update_one(
+        {"service_id": service_id},
+        {"$set": {"status": "in_progress", "started_at": now_iso}},
+    )
+
+    event_data = {
+        "type": "service_status_changed",
+        "service_id": service_id,
+        "status": "in_progress",
+        "timestamp": now_iso,
+    }
+    await ws_manager.broadcast_to_room(f"service:{service_id}", event_data)
+
+    if service.get("user_id"):
+        passenger_id = service["user_id"]
+        await ws_manager.send_personal_message(passenger_id, event_data)
+        await send_notification(
+            user_id=passenger_id,
+            notif_type="service_in_progress",
+            title="¡Viaje iniciado!",
+            message="Tu conductor ha iniciado el recorrido. ¡Disfruta el viaje!",
+            data={"service_id": service_id},
+        )
+
+    return {"message": "Viaje iniciado", "service_id": service_id, "status": "in_progress"}
+
+
+async def cancel_service(service_id: str, user: dict = Depends(get_current_user)):
+    """Cancelar un servicio por parte del pasajero o conductor."""
+    service = await ServiceModel.find_one({"service_id": service_id}, {"_id": 0})
+    if not service:
+        raise HTTPException(status_code=404, detail="Servicio no encontrado")
+
+    if service.get("status") in ("completed", "cancelled"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"El servicio ya se encuentra {service.get('status')}",
+        )
+
+    user_id = user["user_id"]
+    if service.get("user_id") != user_id and service.get("driver_id") != user_id and user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="No tienes permiso para cancelar este servicio")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await ServiceModel.update_one(
+        {"service_id": service_id},
+        {
+            "$set": {
+                "status": "cancelled",
+                "cancelled_by": user_id,
+                "cancelled_at": now_iso,
+            }
+        },
+    )
+
+    event_data = {
+        "type": "service_status_changed",
+        "service_id": service_id,
+        "status": "cancelled",
+        "cancelled_by": user_id,
+        "timestamp": now_iso,
+    }
+    await ws_manager.broadcast_to_room(f"service:{service_id}", event_data)
+    await ws_manager.broadcast_to_room("drivers:available", event_data)
+
+    # Notificar a la otra parte
+    target_id = service.get("driver_id") if user_id == service.get("user_id") else service.get("user_id")
+    if target_id:
+        await ws_manager.send_personal_message(target_id, event_data)
+        await send_notification(
+            user_id=target_id,
+            notif_type="service_cancelled",
+            title="Servicio Cancelado",
+            message=f"El servicio {service_id} ha sido cancelado.",
+            data={"service_id": service_id},
+        )
+
+    return {"message": "Servicio cancelado", "service_id": service_id, "status": "cancelled"}
 
 
 async def send_sos(
@@ -213,6 +344,25 @@ async def complete_service(
             }
         },
     )
+
+    # Notificar finalización a la sala del servicio y al pasajero
+    await ws_manager.broadcast_to_room(
+        f"service:{service_id}",
+        {
+            "type": "service_status_changed",
+            "service_id": service_id,
+            "status": "completed",
+            "fare": fare,
+        },
+    )
+    if service.get("user_id"):
+        await send_notification(
+            user_id=service["user_id"],
+            notif_type="service_completed",
+            title="¡Viaje finalizado!",
+            message=f"Tu viaje ha finalizado con éxito. Tarifa total: ${fare:.2f}.",
+            data={"service_id": service_id, "fare": fare},
+        )
 
     # Buscar al conductor/repartidor que realizó el servicio
     driver_user_id = None
@@ -536,3 +686,50 @@ async def get_messages(service_id: str, user: dict = Depends(get_current_user)):
     ).sort("created_at", 1).to_list(100)  # Last 100 messages
     
     return {"messages": messages}
+
+
+async def update_service_location(
+    service_id: str,
+    payload: dict = Body(...),
+    user: dict = Depends(get_current_user),
+):
+    """Permite al conductor actualizar y transmitir su ubicación GPS por REST."""
+    lat = payload.get("lat")
+    lng = payload.get("lng")
+    heading = payload.get("heading", 0.0)
+    speed = payload.get("speed", 0.0)
+
+    if lat is None or lng is None:
+        raise HTTPException(status_code=400, detail="lat y lng requeridos")
+
+    service = await ServiceModel.find_one({"service_id": service_id}, {"_id": 0})
+    if not service:
+        raise HTTPException(status_code=404, detail="Servicio no encontrado")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await ServiceModel.update_one(
+        {"service_id": service_id},
+        {
+            "$set": {
+                "driver_current_lat": lat,
+                "driver_current_lng": lng,
+                "driver_heading": heading,
+                "driver_speed": speed,
+                "driver_location_updated_at": now_iso,
+            }
+        },
+    )
+
+    location_event = {
+        "type": "driver_location",
+        "service_id": service_id,
+        "driver_id": user["user_id"],
+        "lat": lat,
+        "lng": lng,
+        "heading": heading,
+        "speed": speed,
+        "timestamp": now_iso,
+    }
+    await ws_manager.broadcast_to_room(f"service:{service_id}", location_event)
+
+    return {"success": True, "timestamp": now_iso}

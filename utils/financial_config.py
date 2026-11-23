@@ -35,11 +35,22 @@ async def get_exchange_rate() -> float:
     return await get_setting("exchange_rate")
 
 
+DEFAULT_FARES = {
+    "fare_min_moto": 1.50,
+    "fare_min_auto": 2.50,
+    "fare_per_km_moto": 0.50,
+    "fare_per_km_auto": 0.85,
+}
+
+
 async def get_fare_config() -> dict:
     """Pisos y costo por km, listos para utils.fare.estimate_fare."""
-    config = await get_financial_config()
-    keys = ("fare_min_moto", "fare_min_auto", "fare_per_km_moto", "fare_per_km_auto")
-    return {k: config[k] for k in keys}
+    try:
+        config = await get_financial_config()
+        keys = ("fare_min_moto", "fare_min_auto", "fare_per_km_moto", "fare_per_km_auto")
+        return {k: config.get(k, DEFAULT_FARES.get(k, 1.0)) for k in keys}
+    except Exception:
+        return DEFAULT_FARES.copy()
 
 
 async def get_daily_subscription_fee() -> float:

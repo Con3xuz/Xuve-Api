@@ -41,7 +41,16 @@ from models.payment_method_models import (
 # VALIDACIONES DE AUTENTICACIÓN Y USUARIOS (auth_controller / socio_controller)
 # ===========================================================================
 
-class UserCreate(BaseModel):
+class EmailNormalizedBase(BaseModel):
+    @field_validator("email", mode="before", check_fields=False)
+    @classmethod
+    def _normalize_email(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
+
+
+class UserCreate(EmailNormalizedBase):
     email: EmailStr
     password: str = Field(min_length=8)
     name: str
@@ -49,16 +58,16 @@ class UserCreate(BaseModel):
     role: str = "user"
 
 
-class VerifyEmail(BaseModel):
+class VerifyEmail(EmailNormalizedBase):
     email: EmailStr
     code: str = Field(min_length=6, max_length=6)
 
 
-class ResendVerification(BaseModel):
+class ResendVerification(EmailNormalizedBase):
     email: EmailStr
 
 
-class ForgotPassword(BaseModel):
+class ForgotPassword(EmailNormalizedBase):
     email: EmailStr
 
 
@@ -67,9 +76,14 @@ class ResetPassword(BaseModel):
     new_password: str = Field(min_length=8)
 
 
-class UserLogin(BaseModel):
+class UserLogin(EmailNormalizedBase):
     email: EmailStr
     password: str
+
+
+class PushTokenRegister(BaseModel):
+    token: str = Field(min_length=5)
+    device_type: Optional[str] = "unknown"  # "expo", "ios", "android", "web"
 
 
 class KYCConductor(BaseModel):

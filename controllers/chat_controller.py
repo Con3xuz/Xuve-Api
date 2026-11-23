@@ -10,6 +10,7 @@ import uuid
 
 from models import db
 from utils.auth import get_current_user
+from utils.websocket_manager import ws_manager
 
 
 
@@ -144,14 +145,26 @@ async def send_message(
         {"$set": {"updated_at": datetime.now(timezone.utc).isoformat()}},
     )
 
-    # Crear notificación para otros participantes
+    # Transmitir en tiempo real por WebSocket
+    await ws_manager.broadcast_to_room(
+        f"chat:{conversation_id}",
+        {
+            "type": "new_chat_message",
+            "conversation_id": conversation_id,
+            "message": message,
+        },
+    )
+
+    # Crear notificación y push para otros participantes
+    from controllers.notification_controller import send_notification
     for participant_id in conv["participants"]:
         if participant_id != user_id and participant_id != "support_xuve":
-            await create_notification_internal(
-                participant_id,
-                "chat_message",
-                f"Nuevo mensaje de {user.get('name')}",
-                {
+            await send_notification(
+                user_id=participant_id,
+                notif_type="chat_message",
+                title=f"Mensaje de {user.get('name', 'Usuario')}",
+                message=content[:100],
+                data={
                     "conversation_id": conversation_id,
                     "message_id": message["message_id"],
                 },

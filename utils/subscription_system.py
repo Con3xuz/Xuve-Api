@@ -88,6 +88,7 @@ async def get_subscription_status(user_id: str) -> dict:
     can_activate = has_today or in_trial or balance >= daily_fee
 
     return {
+        "is_active": has_today or in_trial,
         "has_active_subscription": has_today,
         "in_free_trial": in_trial,
         "trial_days_remaining": trial_days if in_trial else 0,

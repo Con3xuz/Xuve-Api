@@ -1,10 +1,11 @@
 """Controlador de user - Validaciones y lógica de negocio."""
 from models import *
 from fastapi import APIRouter, Depends
+from datetime import datetime, timezone
 
 from models import db
 from utils.auth import get_current_user
-from controllers.validators import VALID_ROLES
+from controllers.validators import VALID_ROLES, PushTokenRegister
 
 
 
@@ -83,3 +84,33 @@ async def get_user_profile(user: dict = Depends(get_current_user)):
             profile_data["linea_profile"] = linea
 
     return profile_data
+
+
+async def register_push_token(
+    payload: PushTokenRegister, user: dict = Depends(get_current_user)
+):
+    """Registra o actualiza el push token del dispositivo para notificaciones remotas."""
+    token = payload.token.strip()
+    device_type = (payload.device_type or "unknown").strip().lower()
+
+    existing_tokens = list(user.get("push_tokens") or [])
+    if token not in existing_tokens:
+        existing_tokens.append(token)
+
+    update_fields = {
+        "push_token": token,
+        "push_tokens": existing_tokens,
+        "device_type": device_type,
+        "push_token_updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    await UserModel.update_one(
+        {"user_id": user["user_id"]},
+        {"$set": update_fields},
+    )
+
+    return {
+        "success": True,
+        "message": "Token de notificación registrado correctamente",
+        "device_type": device_type,
+    }

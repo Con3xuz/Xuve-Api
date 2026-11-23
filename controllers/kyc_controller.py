@@ -113,10 +113,16 @@ async def submit_kyc_request(request: Request, user: dict = Depends(get_current_
 
     user_id = user.get("user_id")
 
-    # SEGURIDAD: el rol solicitado debe estar en la whitelist (nunca admin/user).
+    # SEGURIDAD (Enfoque Uber): Solo se permite verificación KYC para Cliente ('user') y Socio Conductor ('socio_conductor').
     requested_role = body.get("requested_role")
-    if requested_role not in KYC_ELEVATABLE_ROLES:
-        raise HTTPException(status_code=400, detail="Rol solicitado no válido")
+    if requested_role not in ("user", "socio_conductor"):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "KYC_ROLE_NOT_PERMITTED",
+                "message": "Actualmente solo está disponible la verificación KYC para Cliente y Socio Conductor.",
+            },
+        )
 
     # Verificar si ya tiene una solicitud pendiente
     existing = await KYCRequestModel.find_one(

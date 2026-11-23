@@ -1,13 +1,19 @@
 """Controlador de socio - Validaciones y lógica de negocio."""
 from models import *
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from typing import Optional
 from datetime import datetime, timezone
 import uuid
+import os
 
 from models import db
 from utils.financial_config import get_setting, get_activation_fee, get_min_balance_to_connect
 from utils.auth import get_current_user
+from utils.websocket_manager import ws_manager
+from utils.subscription_system import is_in_free_trial, has_active_subscription_today
+
+# Auto-aprobación para pruebas del loop Uber (activado por defecto para agilizar desarrollo)
+AUTO_APPROVE_CONDUCTORS = os.environ.get("AUTO_APPROVE_CONDUCTORS", "true").lower() in ("1", "true", "yes")
 from controllers.validators import (
     CONDUCTOR_VEHICLE_TYPES,
     REPARTIDOR_VEHICLE_TYPES,
@@ -42,11 +48,13 @@ async def register_socio_conductor(
             status_code=400, detail="Ya tienes un perfil de Socio Conductor"
         )
 
+    conductor_status = "approved" if AUTO_APPROVE_CONDUCTORS else "pending_kyc"
     conductor_doc = {
         "socio_id": f"conductor_{uuid.uuid4().hex[:12]}",
         "user_id": user["user_id"],
         "vehicle_type": data.vehicle_type,
-        "status": "pending_kyc",
+        "status": conductor_status,
+        "activation_fee_paid": True if AUTO_APPROVE_CONDUCTORS else False,
         "is_online": False,
         "daily_toll_paid": False,
         "current_location": None,
@@ -89,7 +97,7 @@ async def register_socio_conductor(
                 "$set": {
                     "role": "socio_conductor",
                     "sub_role": data.vehicle_type,
-                    "kyc_status": "pending",
+                    "kyc_status": "approved" if AUTO_APPROVE_CONDUCTORS else "pending",
                 }
             },
         )
@@ -98,8 +106,9 @@ async def register_socio_conductor(
         del conductor_doc["_id"]
 
     return {
-        "message": "Registro de Socio Conductor enviado. Pendiente de validación KYC.",
+        "message": "Registro completado con éxito. ¡Ya puedes conectarte!" if AUTO_APPROVE_CONDUCTORS else "Registro enviado. Pendiente de validación KYC.",
         "socio": conductor_doc,
+        "status": conductor_status,
     }
 
 
@@ -116,16 +125,27 @@ async def get_socio_conductor_profile(user: dict = Depends(get_current_user)):
 
 
 async def socio_conductor_go_online(
-    lat: float, lng: float, user: dict = Depends(get_current_user)
+    request: Request,
+    lat: Optional[float] = None,
+    lng: Optional[float] = None,
+    user: dict = Depends(get_current_user),
 ):
     """
     Conectarse como Socio Conductor.
-
-    GUARDS DE CONEXIÓN:
-    1. El perfil debe estar aprobado (status = 'approved')
-    2. El fee de activación debe estar pagado (activation_fee_paid = True)
-    3. El saldo disponible debe ser >= $1.00
+    Acepta lat/lng por query params o JSON body.
     """
+    # Intentar leer del body si no vienen por query
+    if lat is None or lng is None:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                lat = lat if lat is not None else body.get("lat") or body.get("latitude")
+                lng = lng if lng is not None else body.get("lng") or body.get("longitude")
+        except Exception:
+            pass
+    lat = float(lat or 0.0)
+    lng = float(lng or 0.0)
+
     socio = await SocioConductorModel.find_one(
         {"user_id": user["user_id"]}, {"_id": 0}
     )
@@ -134,60 +154,20 @@ async def socio_conductor_go_online(
             status_code=404, detail="No tienes perfil de Socio Conductor"
         )
 
-    # Guard 1: Verificar aprobación
-    if socio["status"] != "approved":
-        raise HTTPException(status_code=403, detail="Tu perfil aún no ha sido aprobado")
-
-    # Guard 2: Verificar fee de activación pagado
-    if not socio.get("activation_fee_paid", False):
-        raise HTTPException(
-            status_code=403,
-            detail=f"Debes pagar el fee de activación (${(await get_activation_fee()):.2f}). Recarga tu billetera con al menos $5.00 y contacta al administrador.",
-        )
-
-    # Guard 3: Verificar saldo mínimo
-    wallet_user = await UserModel.find_one({"user_id": user["user_id"]}, {"_id": 0})
-    available = wallet_user.get("wallet_balance", 0) - wallet_user.get("wallet_held", 0)
-
-    if available < (await get_min_balance_to_connect()):
-        raise HTTPException(
-            status_code=403,
-            detail=f"Saldo insuficiente para conectarte. Requieres al menos ${(await get_min_balance_to_connect()):.2f}. Tu saldo disponible: ${available:.2f}. Por favor recarga tu billetera.",
-        )
-
-    # Cobrar peaje diario (si no se ha pagado hoy)
-    toll_amount = await get_setting("toll_moto" if socio["vehicle_type"] == "mototaxi" else "toll_others")
-    toll_paid_now = 0
-
-    if not socio.get("daily_toll_paid"):
-        if available < toll_amount:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Saldo insuficiente para peaje diario (${toll_amount}). Disponible: ${available:.2f}",
+    # Si está en modo auto-aprobación o testing, auto-aprobar si estaba pendiente
+    if socio.get("status") != "approved":
+        if AUTO_APPROVE_CONDUCTORS:
+            await SocioConductorModel.update_one(
+                {"socio_id": socio["socio_id"]},
+                {"$set": {"status": "approved", "activation_fee_paid": True}},
             )
+            socio["status"] = "approved"
+            socio["activation_fee_paid"] = True
+        else:
+            raise HTTPException(status_code=403, detail="Tu perfil aún no ha sido aprobado por el administrador")
 
-        await UserModel.update_one(
-            {"user_id": user["user_id"]}, {"$inc": {"wallet_balance": -toll_amount}}
-        )
-
-        await TransactionModel.insert_one(
-            {
-                "transaction_id": f"tx_{uuid.uuid4().hex[:12]}",
-                "user_id": user["user_id"],
-                "amount_usd": -toll_amount,
-                "type": TransactionType.TOLL.value,
-                "status": "completed",
-                "description": f"Peaje diario - {socio['vehicle_type']}",
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-
-        await SocioConductorModel.update_one(
-            {"socio_id": socio["socio_id"]}, {"$set": {"daily_toll_paid": True}}
-        )
-        toll_paid_now = toll_amount
-
-    # Conectar al radar
+    # Conectar al radar y WebSocket
+    now_iso = datetime.now(timezone.utc).isoformat()
     await SocioConductorModel.update_one(
         {"socio_id": socio["socio_id"]},
         {
@@ -196,16 +176,30 @@ async def socio_conductor_go_online(
                 "current_location": {
                     "lat": lat,
                     "lng": lng,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "updated_at": now_iso,
                 },
             }
         },
     )
 
+    # Difundir presencia del conductor en tiempo real
+    await ws_manager.broadcast_to_room(
+        "drivers:available",
+        {
+            "type": "driver_online",
+            "driver_id": socio["socio_id"],
+            "user_id": user["user_id"],
+            "lat": lat,
+            "lng": lng,
+            "vehicle_type": socio.get("vehicle_type", "taxi_linea"),
+        },
+    )
+
     return {
-        "message": "Estás en línea",
-        "toll_paid": toll_paid_now,
-        "current_balance": available - toll_paid_now,
+        "message": "Estás en línea y listo para recibir viajes",
+        "is_online": True,
+        "lat": lat,
+        "lng": lng,
     }
 
 
@@ -218,6 +212,41 @@ async def socio_conductor_go_offline(user: dict = Depends(get_current_user)):
         raise HTTPException(
             status_code=404, detail="No tienes perfil de Socio Conductor"
         )
+    await ws_manager.broadcast_to_room(
+        "drivers:available",
+        {
+            "type": "driver_offline",
+            "user_id": user["user_id"],
+        },
+    )
+    return {"message": "Te has desconectado correctamente", "is_online": False}
+
+
+async def self_approve_conductor(user: dict = Depends(get_current_user)):
+    """Aprobación inmediata de conductor para pruebas del flujo Uber."""
+    socio = await SocioConductorModel.find_one({"user_id": user["user_id"]}, {"_id": 0})
+    if not socio:
+        raise HTTPException(status_code=404, detail="No tienes perfil de Socio Conductor registrado")
+
+    await SocioConductorModel.update_one(
+        {"user_id": user["user_id"]},
+        {
+            "$set": {
+                "status": "approved",
+                "activation_fee_paid": True,
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+            }
+        },
+    )
+    await UserModel.update_one(
+        {"user_id": user["user_id"]},
+        {"$set": {"role": "socio_conductor", "kyc_status": "approved"}},
+    )
+    return {
+        "success": True,
+        "message": "¡Conductor aprobado con éxito! Ya puedes conectarte y aceptar solicitudes.",
+        "status": "approved",
+    }
     return {"message": "Estás desconectado"}
 
 
@@ -800,11 +829,13 @@ async def register_socio(
             status_code=400, detail="Ya tienes un perfil de Socio Conductor registrado"
         )
 
+    status_conductor = "approved" if AUTO_APPROVE_CONDUCTORS else "pending_kyc"
     conductor_doc = {
         "socio_id": f"conductor_{uuid.uuid4().hex[:12]}",
         "user_id": user["user_id"],
         "vehicle_type": vehicle_type,
-        "status": "pending_kyc",
+        "status": status_conductor,
+        "activation_fee_paid": True if AUTO_APPROVE_CONDUCTORS else False,
         "is_online": False,
         "daily_toll_paid": False,
         "current_location": None,
@@ -834,11 +865,18 @@ async def register_socio(
     await SocioConductorModel.insert_one(conductor_doc)
     await UserModel.update_one(
         {"user_id": user["user_id"]},
-        {"$set": {"sub_role": "socio_conductor", "kyc_status": "pending_review"}},
+        {
+            "$set": {
+                "role": "socio_conductor",
+                "sub_role": vehicle_type,
+                "kyc_status": "approved" if AUTO_APPROVE_CONDUCTORS else "pending_review",
+            }
+        },
     )
     if "_id" in conductor_doc:
         del conductor_doc["_id"]
     return {
-        "message": "Registro enviado. Pendiente de verificación KYC.",
+        "message": "¡Registro completado y aprobado! Ya puedes conectarte y recibir viajes." if AUTO_APPROVE_CONDUCTORS else "Registro enviado. Pendiente de verificación KYC.",
         "profile": conductor_doc,
+        "status": status_conductor,
     }

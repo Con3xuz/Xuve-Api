@@ -6,3 +6,4 @@ router = APIRouter(prefix="/user", tags=["User"])
 
 router.get("/dashboard-route")(user_controller.get_user_dashboard_route)
 router.get("/profile")(user_controller.get_user_profile)
+router.post("/push-token")(user_controller.register_push_token)
