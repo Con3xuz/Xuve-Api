@@ -1,0 +1,198 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: omni_postgres_prod
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-omni_db}
+    # I-A2: TLS in transit. Postgres exige SSL para todas las conexiones que
+    # entran desde la red interna de Docker. Los certificados se montan en
+    # ``/etc/ssl/postgres/`` (read-only, propiedad de root). El operador
+    # genera el par con ``openssl req -new -x509 -nodes -newkey rsa:4096 \
+    # -keyout server.key -out server.crt -days 365 -subj "/CN=db"`` y los
+    # coloca en ``ops/postgres/certs/``.
+    command:
+      - "postgres"
+      - "-c"
+      - "ssl=on"
+      - "-c"
+      - "ssl_cert_file=/etc/ssl/postgres/server.crt"
+      - "-c"
+      - "ssl_key_file=/etc/ssl/postgres/server.key"
+      - "-c"
+      - "ssl_min_protocol_version=TLSv1.2"
+      - "-c"
+      - "ssl_prefer_server_ciphers=on"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./ops/postgres/certs:/etc/ssl/postgres:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-omni_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: omni_redis_prod
+    restart: always
+    # I-A3: hardening de Redis.
+    #   1. ``--requirepass`` exige password en cada conexión (ya estaba).
+    #   2. ``--rename-command FLUSHALL/CONFIG/KEYS/SHUTDOWN ""`` deshabilita
+    #      las commands más peligrosas si una credencial se filtra. Quien
+    #      necesite ejecutar admin tasks debe entrar al contenedor y editar
+    #      la config — no puede hacerlo vía API.
+    #   3. ``protected-mode yes`` y ``bind 127.0.0.1`` aseguran que Redis no
+    #      acepte conexiones fuera de la red interna de Docker.
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+      - "--requirepass"
+      - "${REDIS_PASSWORD}"
+      - "--rename-command"
+      - "FLUSHALL"
+      - ""
+      - "--rename-command"
+      - "FLUSHDB"
+      - ""
+      - "--rename-command"
+      - "CONFIG"
+      - ""
+      - "--rename-command"
+      - "KEYS"
+      - ""
+      - "--rename-command"
+      - "SHUTDOWN"
+      - ""
+      - "--protected-mode"
+      - "yes"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # I-A6: motor de antivirus para uploads. ClamAV escucha en 3310/tcp dentro
+  # de la red interna; ningún puerto se publica al host. El backend conecta
+  # vía CLAMD_HOST=clamav y ``AV_REQUIRED=true`` exige que el escaneo esté
+  # disponible antes de aceptar uploads (fail-closed).
+  clamav:
+    image: clamav/clamav:1.4
+    container_name: omni_clamav_prod
+    restart: always
+    expose:
+      - "3310"
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - clamav_data:/var/lib/clamav
+    healthcheck:
+      test: ["CMD-SHELL", "echo PING | nc -w 2 localhost 3310 | grep -q PONG"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: omni_backend_prod
+    restart: always
+    # I-A1: el backend NO publica puerto al host. Solo se accede a través
+    # del reverse-proxy (nginx) por TLS. Mantener `expose` deja el puerto
+    # 8000 disponible únicamente dentro de la red interna de Docker.
+    expose:
+      - "8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Sprint 5 — I-A7: rootfs inmutable. Un atacante que logre RCE no podrá
+    # escribir webshells, modificar el código, ni persistir binarios. Los
+    # únicos paths escribibles son los tmpfs declarados abajo (memoria, no
+    # disco — se borran al reiniciar) y el volumen nombrado de uploads.
+    read_only: true
+    tmpfs:
+      # /tmp: lo usan gunicorn (worker-tmp-dir), alembic y librerías Python
+      # genéricas. 128 MiB y noexec/nosuid para que un payload escrito ahí
+      # no pueda ser ejecutado como binario ni escalar privilegios.
+      - /tmp:rw,size=128m,mode=1777,noexec,nosuid,nodev
+      # /run: pid files / sockets de utilidades del runtime de Python.
+      - /run:rw,size=16m,mode=1777,noexec,nosuid,nodev
+      # /var/tmp: algunas libs de OpenSSL/Postgres caen aquí si /tmp falla.
+      - /var/tmp:rw,size=32m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      # Único path persistente y escribible. Los archivos subidos viven aquí
+      # y sobreviven a reinicios; el resto del FS es read-only.
+      - uploads_data:/app/uploads
+      # Sprint 5 — DB TLS verify-full: el backend monta la CA root de
+      # Postgres en read-only para validar la cadena del servidor. Si el
+      # archivo no está, asyncpg falla el handshake al arrancar — fail-closed.
+      - ./ops/postgres/certs/ca.crt:/etc/ssl/postgres/ca.crt:ro
+    environment:
+      # I-A2 + Sprint 5: ``ssl=verify-full`` exige que asyncpg valide la
+      # cadena del certificado del servidor Postgres Y que el CN/SAN
+      # coincidan con el host destino (``db``). Sin CA mount el handshake
+      # falla — no hay fallback a tráfico en claro ni a verify-ca.
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-omni_db}
+      - DATABASE_REQUIRE_SSL=${DATABASE_REQUIRE_SSL:-true}
+      - DATABASE_SSL_MODE=${DATABASE_SSL_MODE:-verify-full}
+      - DATABASE_SSL_ROOT_CERT=${DATABASE_SSL_ROOT_CERT:-/etc/ssl/postgres/ca.crt}
+      # S-A7: réplica de lectura opcional. Si está vacío, ``get_async_read_session``
+      # cae al engine principal de escritura (sin penalty). En producción se
+      # apunta a una réplica streaming de Postgres.
+      - DATABASE_URL_READ=${DATABASE_URL_READ:-}
+      - JWT_SECRET=${JWT_SECRET}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - OMNI_ENCRYPTION_KEY=${OMNI_ENCRYPTION_KEY}
+      - RATE_LIMIT_STORAGE_URI=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - GLOBAL_RATE_LIMIT=200
+      - GLOBAL_RATE_WINDOW_SECONDS=60
+      # I-A6: AV obligatorio. ``AV_REQUIRED=true`` hace que upload_routes._av_scan
+      # devuelva HTTP 503 si clamd no responde — ningún upload entra sin escanear.
+      - CLAMD_HOST=${CLAMD_HOST:-clamav}
+      - CLAMD_PORT=${CLAMD_PORT:-3310}
+      - AV_REQUIRED=${AV_REQUIRED:-true}
+      # S-A1: caché Redis para listados de stores/products.
+      - CACHE_REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/1
+      - CACHE_TTL_SECONDS=${CACHE_TTL_SECONDS:-60}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clamav:
+        condition: service_started
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: omni_nginx_prod
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./ops/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ops/nginx/certs:/etc/nginx/certs:ro
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+  redis_data:
+  clamav_data:
+  uploads_data:

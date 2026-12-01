@@ -1,8 +1,4 @@
-# =====================================================================
-# Xuve-Api - .gitignore
-# =====================================================================
-
-# Byte-compiled / optimized / DLL files
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -10,46 +6,35 @@ __pycache__/
 .Python
 
 # Virtual environments
-.venv/
 venv/
+.venv/
 env/
 ENV/
 
-# Distribution / packaging
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
+# Environment variables — NUNCA subir al repo
+.env
+.env.*
+.env*.local
+render-env.txt
+# Excepción: la plantilla pública con valores ficticios SÍ se versiona (Sprint 3).
+!.env.example
 
-# Testing & linting caches
+# Alembic — no versionar migraciones generadas en local si se prefiere
+# migrations/versions/
+
+# Uploads y archivos generados
+uploads/
+*.log
+
+# Testing
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
 htmlcov/
 .coverage
-.coverage.*
 
-# Environment variables & secrets
-.env
-.env*.local
-*.pem
+# MyPy
+.mypy_cache/
 
-# Local database & logs
-*.db
-*.sqlite3
-*.log
-uploads/
-tmp/
-scratch/
-
+# Distribution
+dist/
+build/
+*.egg-info/

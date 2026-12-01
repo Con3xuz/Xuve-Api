@@ -1,0 +1,876 @@
+from __future__ import annotations
+
+import base64 as _base64
+import hashlib
+import hmac as _hmac
+import os
+import secrets as _secrets
+import struct as _struct
+import time as _time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import bcrypt
+import jwt
+from dotenv import load_dotenv
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.canonical_contract import (
+    CANONICAL_DEFAULT_ROLE,
+    normalize_role_to_canonical_role,
+)
+from infrastructure.models.identity import User
+from infrastructure.models.mobility import Service
+from infrastructure.models.wallet import Subscription
+from infrastructure.repositories.kyc_repository import KYCRepository
+from infrastructure.repositories.user_repository import UserRepository
+from infrastructure.repositories.wallet_repository import WalletRepository
+from utils.crypto import decrypt_field, encrypt_field
+from utils.observability import get_logger
+from utils.totp_guard import is_totp_replay, mark_totp_used
+
+_KYC_STATUS_DB_TO_API: dict[str, str] = {
+    "pendiente": "pending",
+    "en_revision": "in_review",
+    "aprobado": "approved",
+    "rechazado": "rejected",
+}
+
+load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+
+JWT_SECRET = os.environ.get("JWT_SECRET")
+if not JWT_SECRET:
+    raise ValueError("JWT_SECRET environment variable must be set for security.")
+
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID") or os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
+
+JWT_ALGORITHM = "HS256"
+ACCESS_TOKEN_TTL_MINUTES = int(os.environ.get("JWT_ACCESS_TOKEN_TTL_MINUTES", "15"))
+REFRESH_TOKEN_TTL_DAYS = int(os.environ.get("JWT_REFRESH_TOKEN_TTL_DAYS", "7"))
+PASSWORD_RESET_TTL_MINUTES = int(os.environ.get("PASSWORD_RESET_TTL_MINUTES", "30"))
+TOKEN_ISSUER = os.environ.get("JWT_ISSUER", "omni-superapp")
+TOKEN_AUDIENCE = os.environ.get("JWT_AUDIENCE", "omni-superapp-client")
+DEFAULT_ROLE_NAME = CANONICAL_DEFAULT_ROLE
+logger = get_logger(__name__)
+
+
+class AuthServiceError(Exception):
+    """Base error for auth service."""
+
+
+class DuplicateEmailError(AuthServiceError):
+    pass
+
+
+class InvalidCredentialsError(AuthServiceError):
+    pass
+
+
+class AuthenticationError(AuthServiceError):
+    pass
+
+
+class InvalidRefreshTokenError(AuthenticationError):
+    pass
+
+
+class UserNotFoundError(AuthServiceError):
+    pass
+
+
+class UnverifiedAccountError(AuthServiceError):
+    """Raised when a Google login attempts to link to an unverified local account."""
+
+
+class AccountPendingVerificationError(AuthServiceError):
+    """Raised when a local email/password login is attempted on an unverified account."""
+
+
+class MFANotConfiguredError(AuthServiceError):
+    """Raised when MFA verification is requested but no secret is stored for the user."""
+
+
+class AuthService:
+    def __init__(self, session: AsyncSession, user_repository: UserRepository):
+        self.session = session
+        self.user_repository = user_repository
+
+    @staticmethod
+    def hash_password(password: str) -> str:
+        return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+    @staticmethod
+    def verify_password(password: str, hashed: str) -> bool:
+        return bcrypt.checkpw(password.encode(), hashed.encode())
+
+    @staticmethod
+    def create_token(user_id: str, role: str) -> str:
+        return AuthService.create_access_token(user_id=user_id, role=role)
+
+    @staticmethod
+    def create_access_token(user_id: str, role: str) -> str:
+        issued_at = datetime.now(timezone.utc)
+        canonical_role = normalize_role_to_canonical_role(
+            role,
+            logger=logger,
+            context="auth.token_role_input",
+        )
+        payload = {
+            "user_id": user_id,
+            "sub": user_id,
+            "role": canonical_role,
+            "type": "access",
+            "jti": uuid.uuid4().hex,
+            "iat": issued_at,
+            "n": uuid.uuid4().hex[:8],
+            "exp": issued_at + timedelta(minutes=ACCESS_TOKEN_TTL_MINUTES),
+            "iss": TOKEN_ISSUER,
+            "aud": TOKEN_AUDIENCE,
+        }
+        return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+    @staticmethod
+    def _create_refresh_token(user_id: str, role: str) -> tuple[str, datetime]:
+        issued_at = datetime.now(timezone.utc)
+        canonical_role = normalize_role_to_canonical_role(
+            role,
+            logger=logger,
+            context="auth.refresh_role_input",
+        )
+        expires_at = issued_at + timedelta(days=REFRESH_TOKEN_TTL_DAYS)
+        payload = {
+            "user_id": user_id,
+            "sub": user_id,
+            "role": canonical_role,
+            "type": "refresh",
+            "jti": uuid.uuid4().hex,
+            "iat": issued_at,
+            "n": uuid.uuid4().hex[:8],
+            "exp": expires_at,
+            "iss": TOKEN_ISSUER,
+            "aud": TOKEN_AUDIENCE,
+        }
+        return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM), expires_at
+
+    async def register_user(
+        self,
+        *,
+        email: str,
+        password: str,
+        name: str,
+        phone: str | None,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> dict[str, Any]:
+        _ = user_agent
+        _ = ip_address
+        normalized_email = email.strip().lower()
+        existing = await self.user_repository.get_user_by_email(normalized_email)
+        if existing:
+            raise DuplicateEmailError("Email already registered")
+
+        try:
+            password_hash = self.hash_password(password)
+            env_name = os.environ.get("ENVIRONMENT", "development").strip().lower()
+            smtp_configured = bool(os.environ.get("SMTP_HOST", "").strip())
+            force_auto_activate = (
+                os.environ.get("AUTH_AUTO_ACTIVATE_USERS", "").strip().lower() == "true"
+            )
+            auto_activate = force_auto_activate or (
+                env_name != "production" and not smtp_configured
+            )
+            user = await self.user_repository.create_user(
+                email=normalized_email,
+                password_hash=password_hash,
+                full_name=name,
+                phone=phone,
+                is_active=auto_activate,
+            )
+
+            base_role = await self.user_repository.get_role_by_name(DEFAULT_ROLE_NAME)
+            if not base_role:
+                base_role = await self.user_repository.create_role(
+                    DEFAULT_ROLE_NAME,
+                    "Rol base para clientes",
+                )
+            await self.user_repository.assign_role(user.id, base_role.id)
+
+            wallet_repository = WalletRepository(self.session)
+            existing_wallet = await wallet_repository.get_wallet_by_user_id(
+                user_id=user.id,
+                wallet_type="principal",
+                for_update=True,
+            )
+            if not existing_wallet:
+                await wallet_repository.create_wallet(
+                    user_id=user.id,
+                    wallet_type="principal",
+                    currency_code="USD",
+                )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            if "uq_users_email" in str(exc).lower() or "users_email_key" in str(exc).lower():
+                raise DuplicateEmailError("Email already registered") from exc
+            raise
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        refreshed = await self.user_repository.get_user_by_id(user.id)
+        if not refreshed:
+            raise UserNotFoundError("User not found after registration")
+        return {
+            "user_id": str(refreshed.id),
+            "email": refreshed.email,
+            "registered": True,
+        }
+
+    async def login_user(
+        self,
+        *,
+        email: str,
+        password: str,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        user = await self.user_repository.get_user_by_email(email.strip().lower())
+        if not user or not self.verify_password(password, user.password_hash):
+            raise InvalidCredentialsError("Invalid credentials")
+        if not user.is_active:
+            # Surface a distinct error so clients can prompt the user to verify their email,
+            # without leaking any information not already known from the registration response.
+            raise AccountPendingVerificationError("Account pending email verification")
+
+        role_name = await self._resolve_primary_role(user)
+        api_role = self._to_canonical_role(role_name)
+        access_token = self.create_access_token(str(user.id), api_role)
+        refresh_token, refresh_expires_at = self._create_refresh_token(str(user.id), api_role)
+
+        try:
+            await self.user_repository.create_session(
+                user_id=user.id,
+                session_token=self._hash_token(refresh_token),
+                expires_at=refresh_expires_at,
+                user_agent=user_agent,
+                ip_address=ip_address,
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        refreshed = await self.user_repository.get_user_by_id(user.id)
+        if not refreshed:
+            raise UserNotFoundError("User not found")
+        return await self._serialize_user(refreshed), access_token, refresh_token
+
+    async def google_session_login(
+        self,
+        *,
+        session_id: str,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        if not GOOGLE_CLIENT_ID:
+            raise AuthenticationError("Invalid session (Server configuration error)")
+
+        try:
+            id_info = id_token.verify_oauth2_token(
+                session_id,
+                google_requests.Request(),
+                GOOGLE_CLIENT_ID,
+            )
+        except ValueError as exc:
+            raise AuthenticationError("Invalid session token") from exc
+
+        if not id_info.get("email_verified"):
+            raise AuthenticationError("Google account email not verified")
+
+        email = str(id_info.get("email", "")).strip().lower()
+        if not email:
+            raise AuthenticationError("Invalid session token")
+
+        try:
+            user = await self.user_repository.get_user_by_email(email)
+            if user and not user.is_active:
+                # An unverified local registration exists for this email.
+                # Linking via Google would allow account takeover — block it.
+                raise UnverifiedAccountError(
+                    "Esta cuenta fue registrada localmente y aún no ha sido verificada. "
+                    "Por favor verifica tu cuenta local antes de iniciar sesión con Google."
+                )
+            if not user:
+                user = await self.user_repository.create_user(
+                    email=email,
+                    password_hash=self.hash_password(uuid.uuid4().hex),
+                    full_name=id_info.get("name", ""),
+                    phone="",
+                    is_active=True,
+                )
+                base_role = await self.user_repository.get_role_by_name(DEFAULT_ROLE_NAME)
+                if not base_role:
+                    base_role = await self.user_repository.create_role(
+                        DEFAULT_ROLE_NAME,
+                        "Rol base para clientes",
+                    )
+                await self.user_repository.assign_role(user.id, base_role.id)
+
+            role_name = await self._resolve_primary_role(user)
+            api_role = self._to_canonical_role(role_name)
+            access_token = self.create_access_token(str(user.id), api_role)
+            refresh_token, refresh_expires_at = self._create_refresh_token(
+                str(user.id),
+                api_role,
+            )
+
+            await self.user_repository.create_session(
+                user_id=user.id,
+                session_token=self._hash_token(refresh_token),
+                expires_at=refresh_expires_at,
+                user_agent=user_agent,
+                ip_address=ip_address,
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        refreshed = await self.user_repository.get_user_by_id(user.id)
+        if not refreshed:
+            raise UserNotFoundError("User not found")
+        return await self._serialize_user(refreshed), access_token, refresh_token
+
+    async def refresh_session(
+        self,
+        *,
+        refresh_token: str,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        payload = self._decode_token(refresh_token, allow_legacy=False)
+        if payload.get("type") != "refresh":
+            raise InvalidRefreshTokenError("Invalid refresh token")
+
+        token_hash = self._hash_token(refresh_token)
+        now = datetime.now(timezone.utc)
+        session_row = await self.user_repository.get_session_by_token(
+            token_hash,
+            for_update=True,
+        )
+        if session_row is None:
+            raise InvalidRefreshTokenError("Refresh session not found")
+        if session_row.revoked_at is not None or session_row.expires_at < now:
+            raise InvalidRefreshTokenError("Refresh token expired")
+        if not session_row.user or not session_row.user.is_active:
+            raise InvalidRefreshTokenError("User not found")
+
+        try:
+            await self.user_repository.revoke_session(session=session_row, revoked_at=now)
+            role_name = await self._resolve_primary_role(session_row.user)
+            api_role = self._to_canonical_role(role_name)
+            access_token = self.create_access_token(str(session_row.user.id), api_role)
+            new_refresh_token, new_refresh_expires_at = self._create_refresh_token(
+                str(session_row.user.id),
+                api_role,
+            )
+            await self.user_repository.create_session(
+                user_id=session_row.user.id,
+                session_token=self._hash_token(new_refresh_token),
+                expires_at=new_refresh_expires_at,
+                user_agent=user_agent,
+                ip_address=ip_address,
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        refreshed = await self.user_repository.get_user_by_id(session_row.user.id)
+        if not refreshed:
+            raise UserNotFoundError("User not found")
+        return await self._serialize_user(refreshed), access_token, new_refresh_token
+
+    async def logout(
+        self,
+        *,
+        access_token: str | None = None,
+        refresh_token: str | None = None,
+    ) -> None:
+        if not access_token and not refresh_token:
+            return
+        try:
+            now = datetime.now(timezone.utc)
+            has_mutation = False
+
+            if refresh_token:
+                revoked = await self.user_repository.revoke_session_by_token(
+                    session_token=self._hash_token(refresh_token),
+                    revoked_at=now,
+                )
+                has_mutation = has_mutation or revoked is not None
+
+            if access_token:
+                try:
+                    payload = self._decode_token(
+                        access_token,
+                        verify_exp=False,
+                        allow_legacy=True,
+                    )
+                except AuthenticationError:
+                    payload = {}
+                if payload and not payload.get("_legacy"):
+                    jti = payload.get("jti")
+                    token_type = payload.get("type")
+                    exp_dt = self._decode_payload_exp(payload)
+                    if (
+                        isinstance(jti, str)
+                        and jti
+                        and token_type == "access"
+                        and exp_dt >= now
+                    ):
+                        await self.user_repository.denylist_token_jti(
+                            jti=jti,
+                            token_type="access",
+                            expires_at=exp_dt,
+                            reason="logout",
+                            revoked_at=now,
+                        )
+                        has_mutation = True
+
+            if has_mutation:
+                await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+    async def authenticate_token(self, token: str) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        payload = self._decode_token(token)
+
+        if payload.get("type") != "access":
+            raise AuthenticationError("Invalid token type")
+
+        jti = payload.get("jti")
+        if not isinstance(jti, str) or not jti:
+            raise AuthenticationError("Invalid token")
+        if await self.user_repository.is_token_jti_denylisted(
+            jti=jti,
+            token_type="access",
+            at_time=now,
+        ):
+            raise AuthenticationError("Token revoked")
+
+        user_id = payload.get("sub") or payload.get("user_id")
+        user_uuid = self._parse_uuid(user_id)
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user or not user.is_active:
+            raise AuthenticationError("User not found")
+        return await self._serialize_user(user)
+
+    async def update_profile(
+        self,
+        *,
+        user_id: str,
+        name: str | None = None,
+        phone: str | None = None,
+    ) -> dict[str, Any]:
+        user_uuid = self._parse_uuid(user_id)
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user:
+            raise UserNotFoundError("User not found")
+
+        try:
+            updated = await self.user_repository.update_user_profile(
+                user,
+                full_name=name if name is not None else None,
+                phone=phone if phone is not None else None,
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        return await self._serialize_user(updated)
+
+    async def _resolve_primary_role(self, user: User) -> str:
+        role_names = await self.user_repository.list_user_role_names(user)
+        if not role_names:
+            return DEFAULT_ROLE_NAME
+        return role_names[0]
+
+    async def _serialize_user(self, user: User) -> dict[str, Any]:
+        role_name = DEFAULT_ROLE_NAME
+        if user.user_roles:
+            role = user.user_roles[0].role if user.user_roles[0] else None
+            if role and role.name:
+                role_name = role.name
+
+        wallet_repo = WalletRepository(self.session)
+        wallet = await wallet_repo.get_wallet_by_user_id(
+            user_id=user.id,
+            wallet_type="principal",
+        )
+        wallet_balance = float(wallet.balance) if wallet else 0.0
+        wallet_held = (
+            float(await wallet_repo.get_active_holds_total(wallet_id=wallet.id))
+            if wallet
+            else 0.0
+        )
+
+        kyc_repo = KYCRepository(self.session)
+        latest_kyc = await kyc_repo.get_latest_request_for_user(
+            user_id=user.id,
+            include_documents=False,
+            include_reviews=False,
+        )
+        kyc_status = (
+            _KYC_STATUS_DB_TO_API.get(latest_kyc.status, "pending")
+            if latest_kyc
+            else "none"
+        )
+
+        stmt = select(func.count()).select_from(Service).where(
+            Service.client_id == user.id,
+            Service.status == "finalizado",
+        )
+        result = await self.session.execute(stmt)
+        total_trips: int = result.scalar_one() or 0
+
+        stmt_sub = (
+            select(Subscription.next_billing_at)
+            .where(
+                Subscription.user_id == user.id,
+                Subscription.status == "activa",
+            )
+            .order_by(Subscription.next_billing_at.desc())
+            .limit(1)
+        )
+        result_sub = await self.session.execute(stmt_sub)
+        sub_expires: datetime | None = result_sub.scalar_one_or_none()
+
+        return {
+            "user_id": str(user.id),
+            "email": user.email,
+            "name": user.full_name or "",
+            "phone": user.phone,
+            "picture": None,
+            "role": self._to_canonical_role(role_name),
+            "sub_role": None,
+            "wallet_balance": wallet_balance,
+            "wallet_held": wallet_held,
+            "status": "active" if user.is_active else "inactive",
+            "kyc_status": kyc_status,
+            "avg_rating": 5.0,
+            "total_trips": total_trips,
+            "subscription_expires_at": sub_expires.isoformat() if sub_expires else None,
+            "created_at": user.created_at.isoformat() if user.created_at else None,
+        }
+
+    @staticmethod
+    def _parse_uuid(raw_value: Any) -> uuid.UUID:
+        if raw_value is None:
+            raise AuthenticationError("Invalid token")
+        try:
+            return uuid.UUID(str(raw_value))
+        except (ValueError, TypeError) as exc:
+            raise AuthenticationError("Invalid token") from exc
+
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    @staticmethod
+    def _decode_payload_exp(payload: dict[str, Any]) -> datetime:
+        exp = payload.get("exp")
+        if isinstance(exp, datetime):
+            if exp.tzinfo is None:
+                return exp.replace(tzinfo=timezone.utc)
+            return exp
+        if isinstance(exp, (int, float)):
+            return datetime.fromtimestamp(exp, tz=timezone.utc)
+        raise AuthenticationError("Invalid token")
+
+    @staticmethod
+    def _decode_token(
+        token: str,
+        *,
+        verify_exp: bool = True,
+        allow_legacy: bool = False,  # kept for call-site compatibility; legacy path removed
+    ) -> dict[str, Any]:
+        options = {"verify_exp": verify_exp}
+        try:
+            return jwt.decode(
+                token,
+                JWT_SECRET,
+                algorithms=[JWT_ALGORITHM],
+                options=options,
+                issuer=TOKEN_ISSUER,
+                audience=TOKEN_AUDIENCE,
+            )
+        except jwt.ExpiredSignatureError as exc:
+            raise AuthenticationError("Token expired") from exc
+        except jwt.InvalidTokenError as exc:
+            raise AuthenticationError("Invalid token") from exc
+
+    # ── MFA / TOTP ────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def generate_mfa_secret() -> str:
+        """Return a cryptographically random base32 TOTP secret (160 bits / 32 chars)."""
+        return _base64.b32encode(_secrets.token_bytes(20)).decode()
+
+    @staticmethod
+    def _verify_totp(secret_b32: str, otp: str, *, window: int = 1) -> bool:
+        """RFC 6238 TOTP validation using stdlib only. No external dependencies.
+
+        window=1 allows ±1 step (±30 s) of clock drift.
+        Returns True only if otp matches one of the valid codes for the current window.
+        """
+        provided = otp.strip()
+        if len(provided) != 6 or not provided.isdigit():
+            return False
+        try:
+            key = _base64.b32decode(secret_b32.upper().replace(" ", ""))
+        except Exception:
+            return False
+
+        counter = int(_time.time()) // 30
+        for delta in range(-window, window + 1):
+            msg = _struct.pack(">Q", max(0, counter + delta))
+            h = _hmac.new(key, msg, "sha1").digest()
+            offset = h[-1] & 0x0F
+            raw = _struct.unpack(">I", h[offset : offset + 4])[0]
+            code = str((raw & 0x7FFFFFFF) % 1_000_000).zfill(6)
+            if _hmac.compare_digest(code, provided):
+                return True
+        return False
+
+    async def setup_mfa(self, *, user_id: str) -> dict[str, Any]:
+        """Generate and persist a new TOTP secret for the user.
+
+        Returns the base32 secret and an otpauth:// URI that can be encoded
+        as a QR code for any RFC 6238-compatible authenticator app.
+        Calling this again rotates the secret immediately.
+        """
+        user_uuid = self._parse_uuid(user_id)
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user:
+            raise UserNotFoundError("User not found")
+
+        secret = self.generate_mfa_secret()
+        try:
+            await self.user_repository.set_mfa_secret(user_uuid, encrypt_field(secret))
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        otp_uri = (
+            f"otpauth://totp/OMNI%20SuperApp:{user.email}"
+            f"?secret={secret}&issuer=OMNI%20SuperApp"
+            f"&algorithm=SHA1&digits=6&period=30"
+        )
+        logger.info(
+            "auth.mfa.setup_complete",
+            extra={"extra_fields": {"event": "auth.mfa.setup_complete", "user_id": user_id}},
+        )
+        return {"mfa_secret": secret, "otp_uri": otp_uri}
+
+    async def verify_admin_mfa(self, *, user_id: str, otp: str) -> bool:
+        """Validate a TOTP code for an admin user performing a critical action.
+
+        Raises MFANotConfiguredError if the user has not set up MFA.
+        Returns True if valid, False if the code is wrong (caller should raise HTTP 403).
+        """
+        user_uuid = self._parse_uuid(user_id)
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user:
+            raise UserNotFoundError("User not found")
+        if not user.mfa_secret:
+            raise MFANotConfiguredError("MFA no configurado para este usuario")
+
+        try:
+            plaintext_secret = decrypt_field(user.mfa_secret)
+        except ValueError as exc:
+            raise MFANotConfiguredError(
+                "MFA secret corrompido o cifrado con clave distinta. "
+                "Por favor re-configure MFA con POST /api/auth/mfa/setup"
+            ) from exc
+
+        valid = self._verify_totp(plaintext_secret, otp)
+        if not valid:
+            logger.warning(
+                "auth.mfa.invalid_otp_attempt",
+                extra={
+                    "extra_fields": {
+                        "event": "auth.mfa.invalid_otp_attempt",
+                        "user_id": user_id,
+                    }
+                },
+            )
+            return False
+
+        # Anti-replay: reject codes already consumed within the 90-second window.
+        if await is_totp_replay(user_id, otp):
+            logger.warning(
+                "auth.mfa.totp_replay_detected",
+                extra={
+                    "extra_fields": {
+                        "event": "auth.mfa.totp_replay_detected",
+                        "user_id": user_id,
+                    }
+                },
+            )
+            return False
+
+        await mark_totp_used(user_id, otp)
+        return True
+
+    @staticmethod
+    def _password_hash_fingerprint(password_hash: str) -> str:
+        return hashlib.sha256(password_hash.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def create_password_reset_token(*, user_id: str, password_hash: str) -> str:
+        issued_at = datetime.now(timezone.utc)
+        payload = {
+            "sub": user_id,
+            "type": "password_reset",
+            "ph": AuthService._password_hash_fingerprint(password_hash),
+            "jti": str(uuid.uuid4()),
+            "iss": TOKEN_ISSUER,
+            "aud": TOKEN_AUDIENCE,
+            "iat": issued_at,
+            "exp": issued_at + timedelta(minutes=PASSWORD_RESET_TTL_MINUTES),
+        }
+        return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+    @staticmethod
+    def _send_password_reset_email_sync(*, recipient: str, reset_link: str) -> bool:
+        smtp_host = os.environ.get("SMTP_HOST", "").strip()
+        if not smtp_host:
+            return False
+
+        import smtplib
+        from email.message import EmailMessage
+
+        smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+        smtp_user = os.environ.get("SMTP_USER", "").strip()
+        smtp_password = os.environ.get("SMTP_PASSWORD", "")
+        smtp_from = os.environ.get("SMTP_FROM", smtp_user or "no-reply@xuve.net").strip()
+        smtp_from_name = os.environ.get("SMTP_FROM_NAME", "Xuve").strip()
+
+        msg = EmailMessage()
+        msg["Subject"] = "Restablece tu contraseña en Xuve"
+        msg["From"] = f"{smtp_from_name} <{smtp_from}>"
+        msg["To"] = recipient
+        msg.set_content(
+            "Recibimos una solicitud para restablecer tu contraseña en Xuve.\n\n"
+            f"Abre el siguiente enlace (válido por {PASSWORD_RESET_TTL_MINUTES} minutos):\n"
+            f"{reset_link}\n\n"
+            "Si no solicitaste este cambio, puedes ignorar este correo."
+        )
+
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            server.ehlo()
+            if smtp_port in (587, 25):
+                server.starttls()
+                server.ehlo()
+            if smtp_user and smtp_password:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        return True
+
+    async def request_password_reset(self, *, email: str) -> dict[str, str]:
+        """Generate a single-use signed reset token and dispatch email if SMTP is configured.
+
+        Always returns a uniform message so account existence is never disclosed.
+        """
+        normalized_email = email.strip().lower()
+        user = await self.user_repository.get_user_by_email(normalized_email)
+        if user and user.is_active:
+            token = self.create_password_reset_token(
+                user_id=str(user.id),
+                password_hash=user.password_hash,
+            )
+            base_url = os.environ.get("FRONTEND_BASE_URL", "https://app.xuve.net").rstrip("/")
+            reset_link = f"{base_url}/reset-password?token={token}"
+            try:
+                import asyncio
+
+                sent = await asyncio.to_thread(
+                    self._send_password_reset_email_sync,
+                    recipient=normalized_email,
+                    reset_link=reset_link,
+                )
+                logger.info(
+                    "auth.password_reset.requested",
+                    extra={
+                        "extra_fields": {
+                            "event": "auth.password_reset.requested",
+                            "user_id": str(user.id),
+                            "email_dispatched": sent,
+                        }
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "auth.password_reset.email_failed",
+                    extra={
+                        "extra_fields": {
+                            "event": "auth.password_reset.email_failed",
+                            "user_id": str(user.id),
+                            "error": str(exc),
+                        }
+                    },
+                )
+        return {"message": "Si el email existe, se envió un enlace de recuperación."}
+
+    async def reset_password(self, *, token: str, new_password: str) -> dict[str, str]:
+        """Validate a single-use password reset token, update password, and revoke sessions."""
+        payload = self._decode_token(token.strip(), verify_exp=True)
+        if payload.get("type") != "password_reset":
+            raise AuthenticationError("Token de recuperación inválido")
+
+        user_uuid = self._parse_uuid(payload.get("sub"))
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user or not user.is_active:
+            raise AuthenticationError("Token de recuperación inválido")
+
+        expected_fp = self._password_hash_fingerprint(user.password_hash)
+        provided_fp = str(payload.get("ph") or "")
+        if not _hmac.compare_digest(expected_fp, provided_fp):
+            raise AuthenticationError("Token de recuperación inválido o ya utilizado")
+
+        user.password_hash = self.hash_password(new_password)
+        now = datetime.now(timezone.utc)
+        await self.user_repository.revoke_all_user_sessions(
+            user_id=user.id,
+            revoked_at=now,
+        )
+        await self.session.commit()
+        logger.info(
+            "auth.password_reset.completed",
+            extra={
+                "extra_fields": {
+                    "event": "auth.password_reset.completed",
+                    "user_id": str(user.id),
+                }
+            },
+        )
+        return {"message": "Contraseña actualizada correctamente"}
+
+    @staticmethod
+    def _to_canonical_role(role_name: str) -> str:
+        return normalize_role_to_canonical_role(
+            role_name,
+            logger=logger,
+            context="auth.role_input",
+        )

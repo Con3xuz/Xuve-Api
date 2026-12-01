@@ -1,0 +1,18 @@
+# Dependencias AI/LLM — solo para desarrollo, investigación y scripts offline.
+# NO se instalan en la imagen de producción (Dockerfile usa requirements.txt).
+# Reducen la superficie de ataque eliminando SDKs de terceros del runtime.
+-r requirements.txt
+
+# ── LLM / IA ──────────────────────────────────────────────────────────────────
+openai==1.99.9
+huggingface_hub==1.7.2
+litellm==1.80.0
+google-generativeai==0.8.6
+google-genai==1.68.0
+google-ai-generativelanguage==0.6.15
+
+# ── Dependencias exclusivas de los paquetes AI/LLM anteriores ─────────────────
+hf-xet==1.4.2
+jiter==0.13.0
+tiktoken==0.12.0
+tokenizers==0.22.2

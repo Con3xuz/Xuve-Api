@@ -1,0 +1,41 @@
+name: Xuve-Api CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Contract regression guard
+        run: python scripts/contract_regression_guard.py
+
+      - name: Verify single Alembic head
+        run: |
+          HEAD_COUNT=$(alembic heads | wc -l)
+          if [ "$HEAD_COUNT" -ne 1 ]; then
+            echo "Expected 1 Alembic head, found $HEAD_COUNT"
+            alembic heads
+            exit 1
+          fi
+
+      - name: Run unit and security tests
+        env:
+          ENVIRONMENT: test
+          JWT_SECRET: ci-test-jwt-secret-must-be-at-least-32-chars
+          OMNI_ENCRYPTION_KEY: ""
+        run: pytest tests/unit tests/security -q

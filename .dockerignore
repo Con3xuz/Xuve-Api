@@ -1,0 +1,40 @@
+# Secrets and environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+credentials.json
+service_account*.json
+
+# Python artifacts
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Version control
+.git/
+.gitignore
+
+# Test infrastructure (no debe entrar en producción)
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+pytest.ini
+
+# Dev tooling
+.vscode/
+.idea/
+*.log
+*.tmp
+
+# Docs
+README*.md
+docs/

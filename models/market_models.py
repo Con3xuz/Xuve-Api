@@ -1,71 +1,169 @@
-"""
-Modelos SQL de Market (Tiendas, Productos de Market y Órdenes) en PostgreSQL (Esquema `xuve`).
-"""
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import List, Optional
+from datetime import datetime
+from utils.security_validation import (
+    normalize_optional_text,
+    normalize_text,
+    validate_phone_number,
+    validate_renderable_url,
+)
 
-from typing import Any, Dict, List, Optional
-from models.base import PostgresBaseModel
 
+class MarketProduct(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    product_id: str
+    store_id: str
+    name: str
+    description: str
+    price_usd: float
+    category: str  # comida, supermercado, farmacia
+    image_url: Optional[str] = None
+    available: bool = True
 
-class MarketStoreModel(PostgresBaseModel):
-    """Modelo SQL para la tabla `xuve.market_stores`."""
-    _table_name = "market_stores"
-
+    @field_validator("name", "description", "category", mode="before")
     @classmethod
-    async def find_by_id(cls, store_id: str) -> Optional[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.market_stores WHERE doc->>'store_id' = $1 LIMIT 1"
-        return await cls.sql_fetch_one(sql, store_id)
+    def sanitize_product_fields(cls, value):
+        return normalize_text(
+            value,
+            field_name="Valor",
+            empty_message="Valor inválido",
+            invalid_chars_message="Texto contiene caracteres no permitidos",
+        )
 
+    @field_validator("image_url", mode="before")
     @classmethod
-    async def list_active(cls, limit: int = 100) -> List[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.market_stores WHERE (doc->>'is_active')::boolean = true LIMIT $1"
-        return await cls.sql_fetch_all(sql, limit)
+    def validate_image_url(cls, value):
+        return validate_renderable_url(value, field_name="URL de imagen", none_if_blank=True)
 
 
-class MarketProductModel(PostgresBaseModel):
-    """Modelo SQL para la tabla `xuve.market_products`."""
-    _table_name = "market_products"
+class MarketStore(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    store_id: str
+    name: str
+    category: str
+    address: str
+    lat: float
+    lng: float
+    image_url: Optional[str] = None
+    rating: float = 5.0
+    is_active: bool = True
 
+    @field_validator("name", "category", "address", mode="before")
     @classmethod
-    async def find_by_id(cls, product_id: str) -> Optional[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.market_products WHERE doc->>'product_id' = $1 LIMIT 1"
-        return await cls.sql_fetch_one(sql, product_id)
+    def sanitize_store_fields(cls, value):
+        return normalize_text(
+            value,
+            field_name="Valor",
+            empty_message="Valor inválido",
+            invalid_chars_message="Texto contiene caracteres no permitidos",
+        )
 
+    @field_validator("image_url", mode="before")
     @classmethod
-    async def list_by_store_id(cls, store_id: str, limit: int = 200) -> List[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.market_products WHERE doc->>'store_id' = $1 LIMIT $2"
-        return await cls.sql_fetch_all(sql, store_id, limit)
+    def validate_image_url(cls, value):
+        return validate_renderable_url(value, field_name="URL de imagen", none_if_blank=True)
 
 
-class MarketOrderModel(PostgresBaseModel):
-    """Modelo SQL para la tabla `xuve.market_orders`."""
-    _table_name = "market_orders"
+class CartItem(BaseModel):
+    product_id: str
+    quantity: int = Field(..., ge=1, le=100)
 
+
+class OrderCreate(BaseModel):
+    store_id: str = Field(..., min_length=1, max_length=64)
+    items: List[CartItem] = Field(..., min_length=1, max_length=100)
+    delivery_lat: float
+    delivery_lng: float
+    delivery_address: str = Field(..., min_length=5, max_length=255)
+
+    @field_validator("delivery_address")
     @classmethod
-    async def find_by_id(cls, order_id: str) -> Optional[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.market_orders WHERE doc->>'order_id' = $1 LIMIT 1"
-        return await cls.sql_fetch_one(sql, order_id)
+    def validate_delivery_address(cls, value: str) -> str:
+        return normalize_text(
+            value,
+            field_name="Dirección de entrega",
+            max_length=255,
+            empty_message="Dirección de entrega inválida",
+            invalid_chars_message="Dirección contiene caracteres no permitidos",
+        )
 
 
-class OrderModel(PostgresBaseModel):
-    """Modelo SQL para la tabla `xuve.orders`."""
-    _table_name = "orders"
+class Order(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    order_id: str
+    user_id: str
+    store_id: str
+    driver_id: Optional[str] = None
+    items: List[dict]
+    total_usd: float
+    delivery_fee: float = 2.0
+    commission: float = 0.0
+    status: str  # pending, preparing, in_transit, delivered, cancelled
+    delivery_lat: float
+    delivery_lng: float
+    delivery_address: str
+    created_at: datetime
 
+
+class ComercialRegister(BaseModel):
+    store_name: str = Field(..., min_length=2, max_length=150)
+    category: str = Field(..., min_length=2, max_length=60)  # restaurante, farmacia, supermercado, encomiendas
+    address: str = Field(..., min_length=5, max_length=255)
+    phone: str = Field(..., min_length=7, max_length=20)
+    description: Optional[str] = Field(default=None, max_length=500)
+    logo_url: Optional[str] = Field(default=None, max_length=1024)
+
+    @field_validator("store_name", "category", "address", "description", mode="before")
     @classmethod
-    async def find_by_id(cls, order_id: str) -> Optional[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.orders WHERE doc->>'order_id' = $1 LIMIT 1"
-        return await cls.sql_fetch_one(sql, order_id)
+    def sanitize_text_fields(cls, value):
+        return normalize_optional_text(
+            value,
+            field_name="Valor",
+            empty_message="Valor inválido",
+            invalid_chars_message="Texto contiene caracteres no permitidos",
+            none_if_blank=False,
+        )
 
+    @field_validator("phone")
     @classmethod
-    async def list_by_user_id(cls, user_id: str, limit: int = 50) -> List[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.orders WHERE doc->>'user_id' = $1 ORDER BY created_at DESC LIMIT $2"
-        return await cls.sql_fetch_all(sql, user_id, limit)
+    def validate_phone(cls, value: str) -> str:
+        return validate_phone_number(value)
 
+    @field_validator("logo_url", mode="before")
     @classmethod
-    async def list_by_store_id(cls, store_id: str, limit: int = 50) -> List[Dict[str, Any]]:
-        sql = "SELECT doc FROM xuve.orders WHERE doc->>'store_id' = $1 ORDER BY created_at DESC LIMIT $2"
-        return await cls.sql_fetch_all(sql, store_id, limit)
+    def validate_logo_url(cls, value):
+        return validate_renderable_url(value, field_name="URL de logo", none_if_blank=True)
 
 
-MarketStore = MarketStoreModel
-MarketProduct = MarketProductModel
-Order = OrderModel
+class ProductCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: Optional[str] = Field(default=None, max_length=500)
+    price: float = Field(..., gt=0)
+    category: str = Field(default="comida", min_length=2, max_length=60)
+    image_url: Optional[str] = Field(default=None, max_length=1024)
+    available: bool = True
+
+    @field_validator("name", "category", mode="before")
+    @classmethod
+    def sanitize_required_text_fields(cls, value):
+        return normalize_text(
+            value,
+            field_name="Valor",
+            empty_message="Valor inválido",
+            invalid_chars_message="Texto contiene caracteres no permitidos",
+        )
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def sanitize_optional_description(cls, value):
+        return normalize_optional_text(
+            value,
+            field_name="Descripción",
+            max_length=500,
+            invalid_chars_message="Texto contiene caracteres no permitidos",
+        )
+
+    @field_validator("image_url", mode="before")
+    @classmethod
+    def validate_image_url(cls, value):
+        return validate_renderable_url(value, field_name="URL de imagen", none_if_blank=True)
