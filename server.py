@@ -297,6 +297,15 @@ _trusted_hosts: list[str] = [
     o.replace("https://", "").replace("http://", "").split("/")[0]
     for o in _cors_origins
 ]
+for _extra_host in os.environ.get("ALLOWED_HOSTS", "").split(","):
+    _host = _extra_host.strip()
+    if _host and _host not in _trusted_hosts:
+        _trusted_hosts.append(_host)
+_render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+if _render_host and _render_host not in _trusted_hosts:
+    _trusted_hosts.append(_render_host)
+if os.environ.get("RENDER", "").strip().lower() == "true" and "*.onrender.com" not in _trusted_hosts:
+    _trusted_hosts.append("*.onrender.com")
 # 127.0.0.1 is always trusted: required for Docker HEALTHCHECK and internal probes.
 # This does not weaken security because 127.0.0.1 is not reachable from outside the container.
 for _internal in ("127.0.0.1", "127.0.0.1:8000"):
@@ -315,6 +324,21 @@ if _is_dev:
         if _bare and _bare not in _trusted_hosts:
             _trusted_hosts.append(_bare)
 
+
+class _HealthExemptTrustedHostMiddleware:
+    """Delegate to TrustedHostMiddleware except for internal /api/health probes."""
+
+    def __init__(self, app: ASGIApp, allowed_hosts: list[str]) -> None:
+        self._inner = TrustedHostMiddleware(app, allowed_hosts=allowed_hosts)
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") == "http" and scope.get("path") == "/api/health":
+            await self._app(scope, receive, send)
+            return
+        await self._inner(scope, receive, send)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
@@ -324,5 +348,5 @@ app.add_middleware(
 )
 # Outermost layers — execution order (request): Security → TrustedHost → GlobalRateLimit → CORS → ...
 app.add_middleware(GlobalRateLimitMiddleware)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=_trusted_hosts)
+app.add_middleware(_HealthExemptTrustedHostMiddleware, allowed_hosts=_trusted_hosts)
 app.add_middleware(SecurityHeadersMiddleware, dev_mode=_is_dev)
