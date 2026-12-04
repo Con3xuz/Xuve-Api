@@ -17,9 +17,23 @@ class Base(DeclarativeBase):
     """Declarative base for PostgreSQL models."""
 
 
+def _normalize_async_dsn(dsn: str) -> str:
+    """Normalize postgres:// or postgresql:// URLs to postgresql+asyncpg://."""
+    if dsn.startswith("postgres://"):
+        dsn = "postgresql+asyncpg://" + dsn[len("postgres://") :]
+    elif dsn.startswith("postgresql+psycopg2://"):
+        dsn = "postgresql+asyncpg://" + dsn[len("postgresql+psycopg2://") :]
+    elif dsn.startswith("postgresql://"):
+        dsn = "postgresql+asyncpg://" + dsn[len("postgresql://") :]
+    # asyncpg rejects libpq's ``sslmode=`` query parameter; map to ``ssl=``.
+    dsn = re.sub(r"([?&])sslmode=([^&]*)", r"\1ssl=\2", dsn)
+    return dsn
+
+
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL environment variable is not set")
+DATABASE_URL = _normalize_async_dsn(DATABASE_URL.strip())
 
 
 # Sprint 5 — TLS verify-full hacia Postgres.
@@ -146,6 +160,7 @@ AsyncSessionLocal = async_sessionmaker(
 _READ_DATABASE_URL = os.getenv("DATABASE_URL_READ", "").strip()
 
 if _READ_DATABASE_URL:
+    _READ_DATABASE_URL = _normalize_async_dsn(_READ_DATABASE_URL)
     if _ssl_context is not None:
         _read_dsn = _strip_ssl_from_dsn(_READ_DATABASE_URL)
         _read_connect_args: dict[str, Any] = {"ssl": _ssl_context}

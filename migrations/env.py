@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 
-from infrastructure.database import Base
+from infrastructure.database import Base, _normalize_async_dsn
 from infrastructure import models  # noqa: F401
 
 # this is the Alembic Config object, which provides
@@ -28,6 +28,7 @@ if not database_url:
         "DATABASE_URL environment variable is not set. "
         "Add it to your .env file before running migrations."
     )
+database_url = _normalize_async_dsn(database_url.strip())
 config.set_main_option("sqlalchemy.url", database_url)
 
 # Interpret the config file for Python logging.
