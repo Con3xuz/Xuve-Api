@@ -177,13 +177,8 @@ class AuthService:
 
         try:
             password_hash = self.hash_password(password)
-            env_name = os.environ.get("ENVIRONMENT", "development").strip().lower()
-            smtp_configured = bool(os.environ.get("SMTP_HOST", "").strip())
-            force_auto_activate = (
-                os.environ.get("AUTH_AUTO_ACTIVATE_USERS", "").strip().lower() == "true"
-            )
-            auto_activate = force_auto_activate or (
-                env_name != "production" and not smtp_configured
+            auto_activate = (
+                os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() != "true"
             )
             user = await self.user_repository.create_user(
                 email=normalized_email,
@@ -244,9 +239,11 @@ class AuthService:
         if not user or not self.verify_password(password, user.password_hash):
             raise InvalidCredentialsError("Invalid credentials")
         if not user.is_active:
-            # Surface a distinct error so clients can prompt the user to verify their email,
-            # without leaking any information not already known from the registration response.
-            raise AccountPendingVerificationError("Account pending email verification")
+            if os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() == "true":
+                # Surface a distinct error so clients can prompt the user to verify their email,
+                # without leaking any information not already known from the registration response.
+                raise AccountPendingVerificationError("Account pending email verification")
+            user.is_active = True
 
         role_name = await self._resolve_primary_role(user)
         api_role = self._to_canonical_role(role_name)
@@ -300,12 +297,14 @@ class AuthService:
         try:
             user = await self.user_repository.get_user_by_email(email)
             if user and not user.is_active:
-                # An unverified local registration exists for this email.
-                # Linking via Google would allow account takeover — block it.
-                raise UnverifiedAccountError(
-                    "Esta cuenta fue registrada localmente y aún no ha sido verificada. "
-                    "Por favor verifica tu cuenta local antes de iniciar sesión con Google."
-                )
+                if os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() == "true":
+                    # An unverified local registration exists for this email.
+                    # Linking via Google would allow account takeover — block it.
+                    raise UnverifiedAccountError(
+                        "Esta cuenta fue registrada localmente y aún no ha sido verificada. "
+                        "Por favor verifica tu cuenta local antes de iniciar sesión con Google."
+                    )
+                user.is_active = True
             if not user:
                 user = await self.user_repository.create_user(
                     email=email,
