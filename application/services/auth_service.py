@@ -311,7 +311,7 @@ class AuthService:
                     email=email,
                     password_hash=self.hash_password(uuid.uuid4().hex),
                     full_name=id_info.get("name", ""),
-                    phone="",
+                    phone=None,
                     is_active=True,
                 )
                 base_role = await self.user_repository.get_role_by_name(DEFAULT_ROLE_NAME)

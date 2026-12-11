@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import inspect, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -96,6 +96,14 @@ class UserRepository:
         return user_role
 
     async def list_user_role_names(self, user: User) -> list[str]:
+        if "user_roles" in inspect(user).unloaded:
+            stmt = (
+                select(Role.name)
+                .join(UserRole, UserRole.role_id == Role.id)
+                .where(UserRole.user_id == user.id)
+            )
+            result = await self.session.execute(stmt)
+            return list(result.scalars().all())
         if user.user_roles is None:
             return []
         return [user_role.role.name for user_role in user.user_roles if user_role.role]
