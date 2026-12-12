@@ -98,6 +98,9 @@ async def register(
             password=user_data.password,
             name=user_data.name,
             phone=user_data.phone,
+            role=user_data.role,
+            cedula=user_data.cedula,
+            pago_movil_bank=user_data.pago_movil_bank,
             user_agent=request.headers.get("User-Agent"),
             ip_address=request.client.host if request.client else None,
         )

@@ -56,6 +56,17 @@ class UserCreate(BaseModel):
     password: str = Field(..., min_length=10, max_length=128)
     name: str = Field(..., min_length=2, max_length=120)
     phone: str = Field(..., min_length=7, max_length=20)
+    role: Optional[str] = Field(default="cliente", max_length=32)
+    cedula: Optional[str] = Field(default=None, max_length=20)
+    pago_movil_bank: Optional[str] = Field(default=None, max_length=80)
+
+    @field_validator("role")
+    @classmethod
+    def validate_self_register_role(cls, value: str | None) -> str:
+        normalized = (value or "cliente").strip().lower()
+        if normalized in {"conductor", "socio_conductor"}:
+            return "conductor"
+        return "cliente"
 
     @field_validator("name")
     @classmethod

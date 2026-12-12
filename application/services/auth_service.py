@@ -165,6 +165,9 @@ class AuthService:
         password: str,
         name: str,
         phone: str | None,
+        role: str | None = None,
+        cedula: str | None = None,
+        pago_movil_bank: str | None = None,
         user_agent: str | None = None,
         ip_address: str | None = None,
     ) -> dict[str, Any]:
@@ -174,6 +177,11 @@ class AuthService:
         existing = await self.user_repository.get_user_by_email(normalized_email)
         if existing:
             raise DuplicateEmailError("Email already registered")
+
+        requested_role = (role or DEFAULT_ROLE_NAME).strip().lower()
+        target_role_name = (
+            "conductor" if requested_role in {"conductor", "socio_conductor"} else DEFAULT_ROLE_NAME
+        )
 
         try:
             password_hash = self.hash_password(password)
@@ -187,12 +195,21 @@ class AuthService:
                 phone=phone,
                 is_active=auto_activate,
             )
+            if cedula and cedula.strip():
+                user.cedula = cedula.strip()
+            if pago_movil_bank and pago_movil_bank.strip():
+                user.pago_movil_bank = pago_movil_bank.strip()
 
-            base_role = await self.user_repository.get_role_by_name(DEFAULT_ROLE_NAME)
+            base_role = await self.user_repository.get_role_by_name(target_role_name)
             if not base_role:
+                role_desc = (
+                    "Rol para socios conductores"
+                    if target_role_name == "conductor"
+                    else "Rol base para clientes"
+                )
                 base_role = await self.user_repository.create_role(
-                    DEFAULT_ROLE_NAME,
-                    "Rol base para clientes",
+                    target_role_name,
+                    role_desc,
                 )
             await self.user_repository.assign_role(user.id, base_role.id)
 
@@ -498,18 +515,26 @@ class AuthService:
 
         return await self._serialize_user(updated)
 
-    async def _resolve_primary_role(self, user: User) -> str:
-        role_names = await self.user_repository.list_user_role_names(user)
+    @staticmethod
+    def _pick_primary_role(role_names: list[str]) -> str:
         if not role_names:
             return DEFAULT_ROLE_NAME
+        for name in role_names:
+            if name and name not in {DEFAULT_ROLE_NAME, "user"}:
+                return name
         return role_names[0]
 
+    async def _resolve_primary_role(self, user: User) -> str:
+        role_names = await self.user_repository.list_user_role_names(user)
+        return self._pick_primary_role(role_names)
+
     async def _serialize_user(self, user: User) -> dict[str, Any]:
-        role_name = DEFAULT_ROLE_NAME
-        if user.user_roles:
-            role = user.user_roles[0].role if user.user_roles[0] else None
-            if role and role.name:
-                role_name = role.name
+        role_names = [
+            ur.role.name
+            for ur in (user.user_roles or [])
+            if ur and ur.role and ur.role.name
+        ]
+        role_name = self._pick_primary_role(role_names)
 
         wallet_repo = WalletRepository(self.session)
         wallet = await wallet_repo.get_wallet_by_user_id(
