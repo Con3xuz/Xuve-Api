@@ -275,13 +275,14 @@ class AuthService:
                 user_agent=user_agent,
                 ip_address=ip_address,
             )
+            target_user_id = user.id
             await self.session.commit()
             self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
 
-        refreshed = await self.user_repository.get_user_by_id(user.id)
+        refreshed = await self.user_repository.get_user_by_id(target_user_id)
         if not refreshed:
             raise UserNotFoundError("User not found")
         return await self._serialize_user(refreshed), access_token, refresh_token
@@ -354,13 +355,14 @@ class AuthService:
                 user_agent=user_agent,
                 ip_address=ip_address,
             )
+            target_user_id = user.id
             await self.session.commit()
             self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
 
-        refreshed = await self.user_repository.get_user_by_id(user.id)
+        refreshed = await self.user_repository.get_user_by_id(target_user_id)
         if not refreshed:
             raise UserNotFoundError("User not found")
         return await self._serialize_user(refreshed), access_token, refresh_token
@@ -413,13 +415,14 @@ class AuthService:
                 user_agent=user_agent,
                 ip_address=ip_address,
             )
+            target_user_id = user.id
             await self.session.commit()
             self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
 
-        refreshed = await self.user_repository.get_user_by_id(user.id)
+        refreshed = await self.user_repository.get_user_by_id(target_user_id)
         if not refreshed:
             raise UserNotFoundError("User not found")
         return await self._serialize_user(refreshed), access_token, refresh_token
@@ -465,7 +468,6 @@ class AuthService:
                 ip_address=ip_address,
             )
             await self.session.commit()
-            self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
@@ -524,7 +526,6 @@ class AuthService:
 
             if has_mutation:
                 await self.session.commit()
-            self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
@@ -572,7 +573,6 @@ class AuthService:
                 phone=phone if phone is not None else None,
             )
             await self.session.commit()
-            self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
@@ -756,7 +756,6 @@ class AuthService:
         try:
             await self.user_repository.set_mfa_secret(user_uuid, encrypt_field(secret))
             await self.session.commit()
-            self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
