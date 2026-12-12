@@ -169,6 +169,19 @@ class GoogleSessionRequest(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=4096)
 
 
+class RoleSwitchRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    role: str = Field(..., min_length=1, max_length=32)
+
+    @field_validator("role")
+    @classmethod
+    def validate_target_role(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"cliente", "conductor"}:
+            raise ValueError("Solo se permite cambiar entre cliente y conductor")
+        return normalized
+
+
 class User(BaseModel):
     model_config = ConfigDict(extra="ignore")
     user_id: str

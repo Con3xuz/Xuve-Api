@@ -24,6 +24,7 @@ from models.user_models import (
     GoogleSessionRequest,
     MFAVerifyRequest,
     ResetPasswordRequest,
+    RoleSwitchRequest,
     UserCreate,
     UserLogin,
     UserProfileUpdate,
@@ -401,6 +402,33 @@ async def update_pago_movil_profile(
             "cedula":         db_user.cedula,
         },
     }
+
+
+@router.post("/role")
+async def switch_role(
+    request: Request,
+    body: RoleSwitchRequest,
+    response: Response,
+    user: dict = Depends(get_current_user),
+    auth_service: AuthService = Depends(get_auth_service),
+):
+    """Switch active role between cliente and conductor and issue updated tokens."""
+    try:
+        serialized_user, access_token, refresh_token = await auth_service.switch_user_role(
+            user_id=user["user_id"],
+            target_role=body.role,
+            user_agent=request.headers.get("User-Agent"),
+            ip_address=request.client.host if request.client else None,
+        )
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado") from exc
+
+    _set_auth_cookies(
+        response,
+        access_token=access_token,
+        refresh_token=refresh_token,
+    )
+    return {"user": serialized_user, "token": access_token}
 
 
 @router.patch("/profile")

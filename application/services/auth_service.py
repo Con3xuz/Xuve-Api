@@ -363,6 +363,64 @@ class AuthService:
             raise UserNotFoundError("User not found")
         return await self._serialize_user(refreshed), access_token, refresh_token
 
+    async def switch_user_role(
+        self,
+        *,
+        user_id: str,
+        target_role: str,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        normalized = target_role.strip().lower()
+        if normalized not in {"cliente", "conductor"}:
+            raise AuthServiceError("Rol inválido para cambio de modo")
+
+        user_uuid = self._parse_uuid(user_id)
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user:
+            raise UserNotFoundError("User not found")
+
+        try:
+            role_obj = await self.user_repository.get_role_by_name(normalized)
+            if not role_obj:
+                role_desc = (
+                    "Rol para socios conductores"
+                    if normalized == "conductor"
+                    else "Rol base para clientes"
+                )
+                role_obj = await self.user_repository.create_role(normalized, role_desc)
+
+            # Keep only the selected active mode among cliente/conductor so primary role resolves cleanly
+            for existing_ur in list(user.user_roles or []):
+                if existing_ur.role and existing_ur.role.name in {"cliente", "user", "conductor", "socio_conductor"}:
+                    if existing_ur.role_id != role_obj.id:
+                        await self.session.delete(existing_ur)
+            await self.session.flush()
+            await self.user_repository.assign_role(user.id, role_obj.id)
+
+            api_role = self._to_canonical_role(normalized)
+            access_token = self.create_access_token(str(user.id), api_role)
+            refresh_token, refresh_expires_at = self._create_refresh_token(
+                str(user.id),
+                api_role,
+            )
+            await self.user_repository.create_session(
+                user_id=user.id,
+                session_token=self._hash_token(refresh_token),
+                expires_at=refresh_expires_at,
+                user_agent=user_agent,
+                ip_address=ip_address,
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        refreshed = await self.user_repository.get_user_by_id(user.id)
+        if not refreshed:
+            raise UserNotFoundError("User not found")
+        return await self._serialize_user(refreshed), access_token, refresh_token
+
     async def refresh_session(
         self,
         *,
