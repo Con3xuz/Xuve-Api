@@ -123,6 +123,13 @@ DEFAULT_COVERAGE_ZONES: tuple[dict[str, Any], ...] = (
         "center_lng": -71.1607,
         "radius_meters": 2200,
     },
+    {
+        "zone_id": "merida_metropolitana",
+        "name": "Mérida Metropolitana",
+        "center_lat": 8.5921,
+        "center_lng": -71.1439,
+        "radius_meters": 15000,
+    },
 )
 
 
