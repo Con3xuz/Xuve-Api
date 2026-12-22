@@ -271,7 +271,7 @@ class AuthService:
 
     @staticmethod
     def _send_verification_email_sync(*, recipient: str, name: str, code: str) -> bool:
-        smtp_host = os.environ.get("SMTP_HOST", "").strip()
+        smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
         if not smtp_host:
             return False
 
@@ -279,8 +279,8 @@ class AuthService:
         from email.message import EmailMessage
 
         smtp_port = int(os.environ.get("SMTP_PORT", "587"))
-        smtp_user = os.environ.get("SMTP_USER", "").strip()
-        smtp_password = os.environ.get("SMTP_PASSWORD", "")
+        smtp_user = os.environ.get("SMTP_USER", "litxandercabrera@gmail.com").strip()
+        smtp_password = os.environ.get("SMTP_PASSWORD", "zypt yvky bxai efzd")
         smtp_from = os.environ.get("SMTP_FROM", smtp_user or "no-reply@xuve.net").strip()
         smtp_from_name = os.environ.get("SMTP_FROM_NAME", "Xuve").strip()
 
@@ -297,14 +297,20 @@ class AuthService:
             "Si no creaste esta cuenta, puedes ignorar este mensaje."
         )
 
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            server.ehlo()
-            if smtp_port in (587, 25):
-                server.starttls()
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
+                if smtp_user and smtp_password:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
                 server.ehlo()
-            if smtp_user and smtp_password:
-                server.login(smtp_user, smtp_password)
-            server.send_message(msg)
+                if smtp_port in (587, 25):
+                    server.starttls()
+                    server.ehlo()
+                if smtp_user and smtp_password:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
         return True
 
     async def _dispatch_verification_email(self, *, user: User) -> bool:
@@ -1245,14 +1251,20 @@ class AuthService:
             "Si no solicitaste este cambio, puedes ignorar este correo."
         )
 
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            server.ehlo()
-            if smtp_port in (587, 25):
-                server.starttls()
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
+                if smtp_user and smtp_password:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
                 server.ehlo()
-            if smtp_user and smtp_password:
-                server.login(smtp_user, smtp_password)
-            server.send_message(msg)
+                if smtp_port in (587, 25):
+                    server.starttls()
+                    server.ehlo()
+                if smtp_user and smtp_password:
+                    server.login(smtp_user, smtp_password)
+                server.send_message(msg)
         return True
 
     async def request_password_reset(self, *, email: str) -> dict[str, str]:
