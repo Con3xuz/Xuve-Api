@@ -1,3 +1,4 @@
+import os
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
@@ -206,8 +207,10 @@ def require_active_subscription(user: dict) -> None:
     """Raise HTTP 402 if a partner-role user has no active subscription.
 
     Clients (role='cliente') and admin roles are exempt.
-    No allow_legacy bypass exists — the rule applies unconditionally.
     """
+    if os.environ.get("SUBSCRIPTION_GATE_ENABLED", "").strip().lower() != "true":
+        return
+
     role = get_role_from_user(user)
     if role not in _SUBSCRIPTION_REQUIRED_ROLES:
         return

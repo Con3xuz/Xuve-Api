@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import or_, select, update
@@ -146,7 +146,7 @@ class MobilityRepository:
     async def list_pending_assignments_for_driver(
         self, *, driver_id: uuid.UUID
     ) -> list[ServiceAssignment]:
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         stmt = (
             select(ServiceAssignment)
             .where(
@@ -174,7 +174,7 @@ class MobilityRepository:
         stmt = select(ProviderAvailability).where(ProviderAvailability.driver_id == driver_id)
         result = await self.session.execute(stmt)
         record = result.scalar_one_or_none()
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
 
         if record is None:
             record = ProviderAvailability(
@@ -216,7 +216,7 @@ class MobilityRepository:
 
     async def expire_stale_services(self, *, timeout_seconds: int = 60) -> list[Service]:
         """Mark 'solicitado' services older than timeout_seconds as 'cancelado' (sin conductor)."""
-        cutoff = datetime.utcnow() - timedelta(seconds=timeout_seconds)
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=timeout_seconds)
         stmt = (
             select(Service)
             .where(
@@ -227,7 +227,7 @@ class MobilityRepository:
         )
         result = await self.session.execute(stmt)
         stale = list(result.scalars().all())
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         for service in stale:
             service.status = "cancelado"
             service.canceled_at = now
@@ -243,7 +243,7 @@ class MobilityRepository:
         Expire pending assignment offers.
         Uses `expires_at` when available and falls back to offered age for legacy rows.
         """
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         fallback_cutoff = now - timedelta(seconds=timeout_seconds)
         stmt = (
             select(ServiceAssignment)
@@ -351,7 +351,7 @@ class MobilityRepository:
         belongs to a different driver). Eliminates the read-then-update race
         that allowed two drivers to accept the same service.
         """
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         result = await self.session.execute(
             update(ServiceAssignment)
             .where(ServiceAssignment.id == assignment_id)
@@ -376,7 +376,7 @@ class MobilityRepository:
         concurrent transaction could insert a new pending row between read and
         write.
         """
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         result = await self.session.execute(
             update(ServiceAssignment)
             .where(ServiceAssignment.service_id == service_id)
@@ -547,7 +547,7 @@ class MobilityRepository:
     async def list_stale_pending_release_services(
         self, *, alert_after_minutes: int = 30
     ) -> list[Service]:
-        cutoff = datetime.utcnow() - timedelta(minutes=alert_after_minutes)
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=alert_after_minutes)
         stmt = (
             select(Service)
             .where(

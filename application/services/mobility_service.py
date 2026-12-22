@@ -320,14 +320,12 @@ class MobilityService:
                 current_lat=current_lat,
                 current_lon=current_lon,
             )
+            serialized = self._serialize_availability(availability, full_precision=True)
             await self.session.commit()
         except Exception:
             await self.session.rollback()
             raise
-        # El propio conductor recibe su ubicación con precisión completa;
-        # consumidores externos pasan por _serialize_availability() en su
-        # forma por defecto (enmascarada).
-        return self._serialize_availability(availability, full_precision=True)
+        return serialized
 
     # ─────────────────────── CICLO DE VIDA DEL SERVICIO ──────────────────────
 
