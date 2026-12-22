@@ -35,7 +35,7 @@ VALID_ROLES = [
     "admin_kyc",
 ]
 
-SELF_SERVICE_ROLES = frozenset({"cliente", "conductor", "repartidor", "comercio"})
+SELF_SERVICE_ROLES = frozenset({"cliente", "conductor"})
 
 CONDUCTOR_VEHICLE_TYPES = ["carro_particular", "taxi_linea", "mototaxi"]
 REPARTIDOR_VEHICLE_TYPES = ["bicicleta", "monopatin_electrico", "moto_delivery"]
@@ -57,7 +57,7 @@ _PASSWORD_SPECIAL = re.compile(r"[^A-Za-z0-9\s]")
 class UserCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     email: EmailStr
-    password: str = Field(..., min_length=10, max_length=128)
+    password: str = Field(..., min_length=8, max_length=128)
     name: str = Field(..., min_length=2, max_length=120)
     phone: Optional[str] = Field(default=None, max_length=20)
     role: Optional[str] = Field(default="cliente", max_length=32)
@@ -129,10 +129,21 @@ class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
 
+class VerifyEmailRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    email: EmailStr
+    code: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+class ResendVerificationRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    email: EmailStr
+
+
 class ResetPasswordRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     token: str = Field(..., min_length=16, max_length=2048)
-    new_password: str = Field(..., min_length=10, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
     @field_validator("new_password")
     @classmethod
