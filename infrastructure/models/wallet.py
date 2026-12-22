@@ -186,6 +186,8 @@ class WalletRechargeRequest(Base):
             "user_id",
             "created_at",
         ),
+        Index("ix_wallet_recharge_requests_wallet_id", "wallet_id"),
+        Index("ix_wallet_recharge_requests_verified_by_user_id", "verified_by_user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -272,6 +274,9 @@ class WalletWithdrawalRequest(Base):
             "user_id",
             "created_at",
         ),
+        Index("ix_wallet_withdrawal_requests_wallet_id", "wallet_id"),
+        Index("ix_wallet_withdrawal_requests_approved_by_user_id", "approved_by_user_id"),
+        Index("ix_wallet_withdrawal_requests_settled_by_user_id", "settled_by_user_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -345,6 +350,7 @@ class Subscription(Base):
         ),
         CheckConstraint("amount >= 0", name="ck_subscriptions_amount_non_negative"),
         Index("ix_subscriptions_user_id_status", "user_id", "status"),
+        Index("ix_subscriptions_wallet_id", "wallet_id"),
         Index("ix_subscriptions_created_at", "created_at"),
     )
 

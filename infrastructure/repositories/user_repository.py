@@ -7,7 +7,14 @@ from sqlalchemy import inspect, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from infrastructure.models.identity import Role, Session, TokenDenylist, User, UserRole
+from infrastructure.models.identity import (
+    DriverProfile,
+    Role,
+    Session,
+    TokenDenylist,
+    User,
+    UserRole,
+)
 
 
 class UserRepository:
@@ -18,7 +25,22 @@ class UserRepository:
         stmt = (
             select(User)
             .where(User.email == email)
-            .options(selectinload(User.user_roles).selectinload(UserRole.role))
+            .options(
+                selectinload(User.user_roles).selectinload(UserRole.role),
+                selectinload(User.driver_profile),
+            )
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def get_user_by_phone(self, phone: str) -> User | None:
+        stmt = (
+            select(User)
+            .where(User.phone == phone)
+            .options(
+                selectinload(User.user_roles).selectinload(UserRole.role),
+                selectinload(User.driver_profile),
+            )
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
@@ -27,7 +49,10 @@ class UserRepository:
         stmt = (
             select(User)
             .where(User.id == user_id)
-            .options(selectinload(User.user_roles).selectinload(UserRole.role))
+            .options(
+                selectinload(User.user_roles).selectinload(UserRole.role),
+                selectinload(User.driver_profile),
+            )
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
@@ -40,6 +65,9 @@ class UserRepository:
         full_name: str | None = None,
         phone: str | None = None,
         is_active: bool = True,
+        active_role: str | None = None,
+        sub_role: str | None = None,
+        avatar_url: str | None = None,
     ) -> User:
         user = User(
             email=email,
@@ -47,6 +75,9 @@ class UserRepository:
             full_name=full_name,
             phone=phone,
             is_active=is_active,
+            active_role=active_role,
+            sub_role=sub_role,
+            avatar_url=avatar_url,
         )
         self.session.add(user)
         await self.session.flush()
@@ -59,14 +90,63 @@ class UserRepository:
         *,
         full_name: str | None = None,
         phone: str | None = None,
+        avatar_url: str | None = None,
     ) -> User:
         if full_name is not None:
             user.full_name = full_name
         if phone is not None:
             user.phone = phone
+        if avatar_url is not None:
+            user.avatar_url = avatar_url
         await self.session.flush()
         await self.session.refresh(user)
         return user
+
+    async def upsert_driver_profile(
+        self,
+        *,
+        user_id: uuid.UUID,
+        vehicle_type: str | None = None,
+        plate_number: str | None = None,
+        vehicle_brand: str | None = None,
+        vehicle_model: str | None = None,
+        vehicle_year: int | None = None,
+        vehicle_color: str | None = None,
+        license_category: str | None = None,
+    ) -> DriverProfile:
+        stmt = select(DriverProfile).where(DriverProfile.user_id == user_id)
+        res = await self.session.execute(stmt)
+        profile = res.scalar_one_or_none()
+        if not profile:
+            profile = DriverProfile(
+                user_id=user_id,
+                vehicle_type=vehicle_type or "mototaxi",
+                plate_number=plate_number,
+                vehicle_brand=vehicle_brand,
+                vehicle_model=vehicle_model,
+                vehicle_year=vehicle_year,
+                vehicle_color=vehicle_color,
+                license_category=license_category,
+            )
+            self.session.add(profile)
+        else:
+            if vehicle_type is not None:
+                profile.vehicle_type = vehicle_type
+            if plate_number is not None:
+                profile.plate_number = plate_number
+            if vehicle_brand is not None:
+                profile.vehicle_brand = vehicle_brand
+            if vehicle_model is not None:
+                profile.vehicle_model = vehicle_model
+            if vehicle_year is not None:
+                profile.vehicle_year = vehicle_year
+            if vehicle_color is not None:
+                profile.vehicle_color = vehicle_color
+            if license_category is not None:
+                profile.license_category = license_category
+        await self.session.flush()
+        await self.session.refresh(profile)
+        return profile
 
     async def get_role_by_name(self, name: str) -> Role | None:
         result = await self.session.execute(select(Role).where(Role.name == name))
@@ -117,7 +197,8 @@ class UserRepository:
         stmt = select(Session).where(Session.session_token == session_token).options(
             selectinload(Session.user)
             .selectinload(User.user_roles)
-            .selectinload(UserRole.role)
+            .selectinload(UserRole.role),
+            selectinload(Session.user).selectinload(User.driver_profile),
         )
         if for_update:
             stmt = stmt.with_for_update()

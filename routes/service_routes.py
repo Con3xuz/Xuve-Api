@@ -53,6 +53,10 @@ def _is_driver_role(role: str | None) -> bool:
     return role in {"conductor"}
 
 
+def _is_provider_availability_role(role: str | None) -> bool:
+    return role in {"conductor", "repartidor"}
+
+
 def _is_admin_role(role: str | None) -> bool:
     return role in {"admin", "admin_ops"}
 
@@ -170,12 +174,65 @@ async def get_active_services(
     mobility_service: MobilityService = Depends(get_mobility_service),
 ):
     try:
-        services = await mobility_service.list_active_services_for_client(
-            client_user_id=user["user_id"]
+        if _is_driver_role(user.get("role")):
+            services = await mobility_service.list_active_services_for_driver(
+                driver_user_id=user["user_id"]
+            )
+        else:
+            services = await mobility_service.list_active_services_for_client(
+                client_user_id=user["user_id"]
+            )
+    except Exception as exc:
+        _map_service_exception(exc)
+    return services
+
+
+@router.get("/driver/active")
+async def get_driver_active_services(
+    user: dict = Depends(get_current_user),
+    mobility_service: MobilityService = Depends(get_mobility_service),
+):
+    role = user.get("role")
+    if not _is_driver_role(role) and not _is_admin_role(role):
+        raise HTTPException(status_code=403, detail="Solo conductores pueden ver viajes activos")
+    try:
+        services = await mobility_service.list_active_services_for_driver(
+            driver_user_id=user["user_id"]
         )
     except Exception as exc:
         _map_service_exception(exc)
     return services
+
+
+@router.get("/driver/history")
+async def get_driver_service_history(
+    user: dict = Depends(get_current_user),
+    mobility_service: MobilityService = Depends(get_mobility_service),
+):
+    role = user.get("role")
+    if not _is_driver_role(role) and not _is_admin_role(role):
+        raise HTTPException(status_code=403, detail="Solo conductores pueden ver su historial")
+    try:
+        services = await mobility_service.list_service_history_for_driver(
+            driver_user_id=user["user_id"]
+        )
+    except Exception as exc:
+        _map_service_exception(exc)
+    return services
+
+
+@router.get("/driver/stats")
+async def get_driver_stats(
+    user: dict = Depends(get_current_user),
+    mobility_service: MobilityService = Depends(get_mobility_service),
+):
+    role = user.get("role")
+    if not _is_driver_role(role) and not _is_admin_role(role):
+        raise HTTPException(status_code=403, detail="Solo conductores pueden ver estadísticas")
+    try:
+        return await mobility_service.get_driver_stats(driver_user_id=user["user_id"])
+    except Exception as exc:
+        _map_service_exception(exc)
 
 
 @router.get("/driver/pending")
@@ -201,9 +258,14 @@ async def get_service_history(
     mobility_service: MobilityService = Depends(get_mobility_service),
 ):
     try:
-        services = await mobility_service.list_service_history_for_client(
-            client_user_id=user["user_id"]
-        )
+        if _is_driver_role(user.get("role")):
+            services = await mobility_service.list_service_history_for_driver(
+                driver_user_id=user["user_id"]
+            )
+        else:
+            services = await mobility_service.list_service_history_for_client(
+                client_user_id=user["user_id"]
+            )
     except Exception as exc:
         _map_service_exception(exc)
     return services
@@ -500,6 +562,83 @@ async def complete_service(
     }
 
 
+@router.post("/{service_id}/reject")
+async def reject_service(
+    service_id: str,
+    user: dict = Depends(get_current_user),
+    mobility_service: MobilityService = Depends(get_mobility_service),
+):
+    if not _is_driver_role(user.get("role")) and not _is_admin_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo conductores pueden rechazar ofertas")
+    try:
+        result = await mobility_service.reject_assignment(
+            service_id=service_id,
+            driver_user_id=user["user_id"],
+        )
+    except Exception as exc:
+        _map_service_exception(exc)
+    return {"message": "Oferta rechazada", **result}
+
+
+@router.post("/{service_id}/cancel")
+async def cancel_service(
+    service_id: str,
+    payload: dict | None = Body(default=None),
+    user: dict = Depends(get_current_user),
+    mobility_service: MobilityService = Depends(get_mobility_service),
+):
+    reason = payload.get("reason") if isinstance(payload, dict) else None
+    try:
+        result = await mobility_service.cancel_service(
+            service_id=service_id,
+            actor_user_id=user["user_id"],
+            reason=reason,
+        )
+    except Exception as exc:
+        _map_service_exception(exc)
+    return {"message": "Servicio cancelado", **result}
+
+
+@router.post("/{service_id}/rate")
+async def rate_service(
+    service_id: str,
+    payload: dict = Body(...),
+    user: dict = Depends(get_current_user),
+    mobility_service: MobilityService = Depends(get_mobility_service),
+):
+    score = payload.get("score") if isinstance(payload, dict) else None
+    comment = payload.get("comment") if isinstance(payload, dict) else None
+    if not isinstance(score, int) or score < 1 or score > 5:
+        raise HTTPException(status_code=422, detail="La calificación debe ser un número entre 1 y 5")
+    try:
+        result = await mobility_service.rate_service(
+            service_id=service_id,
+            rater_user_id=user["user_id"],
+            score=score,
+            comment=comment,
+        )
+    except Exception as exc:
+        _map_service_exception(exc)
+    return {"message": "Calificación registrada", "rating": result}
+
+
+@router.get("/provider/availability")
+async def get_provider_availability(
+    user: dict = Depends(get_current_user),
+    mobility_service: MobilityService = Depends(get_mobility_service),
+):
+    role = user.get("role")
+    if not _is_provider_availability_role(role) and not _is_admin_role(role):
+        raise HTTPException(
+            status_code=403, detail="Solo conductores o repartidores pueden consultar disponibilidad"
+        )
+    try:
+        avail = await mobility_service.get_provider_availability(driver_user_id=user["user_id"])
+    except Exception as exc:
+        _map_service_exception(exc)
+    return {"availability": avail}
+
+
 @router.post("/provider/availability")
 async def update_provider_availability(
     availability: dict = Body(...),
@@ -507,9 +646,9 @@ async def update_provider_availability(
     mobility_service: MobilityService = Depends(get_mobility_service),
 ):
     role = user.get("role")
-    if not _is_driver_role(role) and not _is_admin_role(role):
+    if not _is_provider_availability_role(role) and not _is_admin_role(role):
         raise HTTPException(
-            status_code=403, detail="Solo conductores pueden actualizar disponibilidad"
+            status_code=403, detail="Solo conductores o repartidores pueden actualizar disponibilidad"
         )
 
     location = availability.get("location") if isinstance(availability, dict) else None

@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from math import atan2, cos, radians, sin, sqrt
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from application.services.geo_service import (
     CoverageValidationError,
@@ -19,6 +19,7 @@ from application.services.wallet_service import WalletService
 from infrastructure.models.identity import Session as UserSession, User
 from infrastructure.models.mobility import (
     ProviderAvailability,
+    Rating,
     Service,
     ServiceAssignment,
     ServiceDispute,
@@ -1221,6 +1222,276 @@ class MobilityService:
         disputes = await self.mobility_repository.list_service_disputes(status=status, limit=limit)
         return [self._serialize_service_dispute(d) for d in disputes]
 
+    async def list_active_services_for_driver(self, *, driver_user_id: str) -> list[dict[str, Any]]:
+        await self.expire_stale_services(timeout_seconds=DEFAULT_SERVICE_TIMEOUT_SECONDS)
+        driver_uuid = self._parse_uuid(driver_user_id)
+        active_statuses = (
+            "asignado",
+            "conductor_llego",
+            "en_curso",
+            "pending_release",
+            "en_disputa_cobro",
+        )
+        stmt = (
+            select(Service)
+            .where(
+                Service.assigned_driver_id == driver_uuid,
+                Service.status.in_(active_statuses),
+            )
+            .order_by(Service.created_at.desc())
+        )
+        res = await self.session.execute(stmt)
+        services = list(res.scalars().all())
+        return [self._serialize_service(s) for s in services]
+
+    async def list_service_history_for_driver(
+        self, *, driver_user_id: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        driver_uuid = self._parse_uuid(driver_user_id)
+        stmt = (
+            select(Service)
+            .where(
+                Service.assigned_driver_id == driver_uuid,
+                Service.status.in_(("finalizado", "cancelado")),
+            )
+            .order_by(Service.created_at.desc())
+            .limit(limit)
+        )
+        res = await self.session.execute(stmt)
+        services = list(res.scalars().all())
+        return [self._serialize_service(s) for s in services]
+
+    async def get_provider_availability(self, *, driver_user_id: str) -> dict[str, Any]:
+        driver_uuid = self._parse_uuid(driver_user_id)
+        stmt = select(ProviderAvailability).where(ProviderAvailability.driver_id == driver_uuid)
+        avail = (await self.session.execute(stmt)).scalar_one_or_none()
+        if not avail:
+            return {
+                "driver_id": str(driver_uuid),
+                "status": "offline",
+                "is_available": False,
+                "current_lat": None,
+                "current_lon": None,
+                "last_seen_at": None,
+            }
+        data = self._serialize_availability(avail, full_precision=True)
+        data["is_available"] = avail.status == "online"
+        return data
+
+    async def get_driver_stats(self, *, driver_user_id: str) -> dict[str, Any]:
+        driver_uuid = self._parse_uuid(driver_user_id)
+        today_start = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        stmt_today = select(
+            func.count(Service.id),
+            func.coalesce(func.sum(func.coalesce(Service.fare_final, Service.fare_estimate, 0)), 0),
+        ).where(
+            Service.assigned_driver_id == driver_uuid,
+            Service.status == "finalizado",
+            Service.finished_at >= today_start,
+        )
+        row_today = (await self.session.execute(stmt_today)).one()
+        today_trips = int(row_today[0] or 0)
+        today_earnings = float(row_today[1] or 0.0)
+
+        stmt_total = select(func.count(Service.id)).where(
+            Service.assigned_driver_id == driver_uuid,
+            Service.status == "finalizado",
+        )
+        total_trips = int((await self.session.execute(stmt_total)).scalar_one() or 0)
+        avail = await self.get_provider_availability(driver_user_id=driver_user_id)
+        return {
+            "today_trips": today_trips,
+            "today_earnings_usd": round(today_earnings, 2),
+            "total_trips": total_trips,
+            "availability": avail,
+        }
+
+    async def reject_assignment(
+        self,
+        *,
+        service_id: str,
+        driver_user_id: str,
+    ) -> dict[str, Any]:
+        service_uuid = self._parse_uuid(service_id)
+        driver_uuid = self._parse_uuid(driver_user_id)
+        now = datetime.now(timezone.utc)
+        try:
+            stmt = (
+                select(ServiceAssignment)
+                .where(
+                    ServiceAssignment.service_id == service_uuid,
+                    ServiceAssignment.driver_id == driver_uuid,
+                )
+                .with_for_update()
+            )
+            assignment = (await self.session.execute(stmt)).scalar_one_or_none()
+            if not assignment:
+                raise ServiceNotFoundError("Asignación no encontrada")
+            if assignment.status != "pendiente":
+                raise InvalidStateTransitionError("La oferta ya no está pendiente")
+            assignment.status = "rechazado"
+            assignment.responded_at = now
+            await self.session.flush()
+
+            service = await self.mobility_repository.get_service_by_id(
+                service_id=service_uuid, for_update=True
+            )
+            next_assignment = None
+            if service and service.status == "solicitado":
+                next_assignment = await self._dispatch_next_assignment(service=service, now=now)
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        return {
+            "assignment": self._serialize_assignment(assignment),
+            "reassigned": next_assignment is not None,
+        }
+
+    async def cancel_service(
+        self,
+        *,
+        service_id: str,
+        actor_user_id: str,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        service_uuid = self._parse_uuid(service_id)
+        actor_uuid = self._parse_uuid(actor_user_id)
+        now = datetime.now(timezone.utc)
+
+        try:
+            service = await self.mobility_repository.get_service_by_id(
+                service_id=service_uuid, for_update=True
+            )
+            if not service:
+                raise ServiceNotFoundError("Servicio no encontrado")
+            is_client = service.client_id == actor_uuid
+            is_driver = service.assigned_driver_id == actor_uuid
+            if not is_client and not is_driver:
+                raise AuthorizationError("No tienes permiso para cancelar este servicio")
+
+            allowed_for_client = {"solicitado", "asignado", "conductor_llego"}
+            allowed_for_driver = {"asignado", "conductor_llego"}
+            allowed = allowed_for_client if is_client else allowed_for_driver
+            if service.status not in allowed:
+                raise InvalidStateTransitionError(
+                    f"No se puede cancelar un servicio en estado '{service.status}'"
+                )
+
+            cancel_reason = (reason or ("client_cancelled" if is_client else "driver_cancelled")).strip()
+            cancelled, hold_res = await self._cancel_service_with_hold_resolution(
+                service=service,
+                reason=cancel_reason,
+                now=now,
+            )
+            if cancelled.assigned_driver_id:
+                await self.mobility_repository.upsert_provider_availability(
+                    driver_id=cancelled.assigned_driver_id,
+                    status="online",
+                )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        other_party = str(service.assigned_driver_id) if is_client else str(service.client_id)
+        if other_party and other_party != "None":
+            await self._notify_user(
+                user_id=other_party,
+                notification_type="service_cancelled",
+                title="Servicio cancelado",
+                body=f"El viaje fue cancelado ({cancel_reason}).",
+                data={"service_id": service_id},
+            )
+        return {
+            "service": self._serialize_service(cancelled),
+            "hold_resolution": hold_res,
+        }
+
+    async def rate_service(
+        self,
+        *,
+        service_id: str,
+        rater_user_id: str,
+        score: int,
+        comment: str | None = None,
+    ) -> dict[str, Any]:
+        if score < 1 or score > 5:
+            raise InvalidServiceRequestError("La calificación debe estar entre 1 y 5")
+        service_uuid = self._parse_uuid(service_id)
+        rater_uuid = self._parse_uuid(rater_user_id)
+
+        try:
+            service = await self.mobility_repository.get_service_by_id(service_id=service_uuid)
+            if not service:
+                raise ServiceNotFoundError("Servicio no encontrado")
+            if service.status != "finalizado":
+                raise InvalidStateTransitionError(
+                    "Solo puedes calificar servicios finalizados"
+                )
+            if rater_uuid == service.client_id:
+                target_uuid = service.assigned_driver_id
+            elif service.assigned_driver_id and rater_uuid == service.assigned_driver_id:
+                target_uuid = service.client_id
+            else:
+                raise AuthorizationError("Solo las partes del viaje pueden calificarse")
+
+            if not target_uuid:
+                raise InvalidServiceRequestError("No hay contraparte asignada para calificar")
+
+            stmt_dup = select(Rating).where(
+                Rating.service_id == service_uuid,
+                Rating.from_user_id == rater_uuid,
+                Rating.to_user_id == target_uuid,
+            )
+            existing = (await self.session.execute(stmt_dup)).scalar_one_or_none()
+            if existing:
+                return {
+                    "rating_id": str(existing.id),
+                    "service_id": str(service_uuid),
+                    "score": existing.score,
+                    "already_rated": True,
+                }
+
+            rating = Rating(
+                service_id=service_uuid,
+                from_user_id=rater_uuid,
+                to_user_id=target_uuid,
+                score=int(score),
+                comment=comment.strip() if isinstance(comment, str) and comment.strip() else None,
+            )
+            self.session.add(rating)
+            await self.session.flush()
+
+            user_res = await self.session.execute(
+                select(User).where(User.id == target_uuid).with_for_update()
+            )
+            target_user = user_res.scalar_one_or_none()
+            if target_user:
+                prev_count = int(target_user.total_ratings or 0)
+                prev_avg = Decimal(str(target_user.rating_avg)) if target_user.rating_avg is not None else Decimal("5.00")
+                if prev_count == 0:
+                    new_avg = Decimal(str(score))
+                else:
+                    new_avg = ((prev_avg * prev_count) + Decimal(str(score))) / Decimal(str(prev_count + 1))
+                target_user.total_ratings = prev_count + 1
+                target_user.rating_avg = new_avg.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        return {
+            "rating_id": str(rating.id),
+            "service_id": str(service_uuid),
+            "score": rating.score,
+            "already_rated": False,
+        }
+
     # ─────────────────────────── INTERNOS ────────────────────────────────────
 
     async def _issue_strike_inline(
@@ -1240,6 +1511,8 @@ class MobilityService:
         was_banned = new_strikes >= STRIKE_AUTO_BAN_THRESHOLD
         if was_banned:
             user.is_active = False
+            user.is_banned = True
+            user.ban_reason = reason
             await self.session.execute(
                 update(UserSession)
                 .where(UserSession.user_id == user_id)
@@ -1587,6 +1860,7 @@ class MobilityService:
             dropoff_lon = truncate_coordinate(service.dest_lon, PUBLIC_COORD_DECIMALS)
         return {
             "service_id": str(service.id),
+            "service_type": "ride",
             "client_id": str(service.client_id),
             "driver_id": str(service.assigned_driver_id) if service.assigned_driver_id else None,
             "status": service.status,

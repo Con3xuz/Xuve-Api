@@ -1,4 +1,5 @@
 from infrastructure.models.identity import (
+    DriverProfile,
     Permission,
     Role,
     Session,
@@ -20,6 +21,7 @@ from infrastructure.models.mobility import (
     Rating,
     Service,
     ServiceAssignment,
+    ServiceDispute,
 )
 from infrastructure.models.communication import (
     Conversation,
@@ -27,7 +29,8 @@ from infrastructure.models.communication import (
     Message,
     Notification,
 )
-from infrastructure.models.audit_log import AuditLog
+from infrastructure.models.audit_log import AuditLog, AuditLogArchive
+from infrastructure.models.push_token import UserPushToken
 from infrastructure.models.wallet import (
     Hold,
     Subscription,
@@ -42,6 +45,7 @@ from infrastructure.models.trust import Dispute, OrderRating
 
 __all__ = [
     "User",
+    "DriverProfile",
     "Role",
     "Permission",
     "UserRole",
@@ -60,6 +64,8 @@ __all__ = [
     "Message",
     "Notification",
     "AuditLog",
+    "AuditLogArchive",
+    "UserPushToken",
     "Wallet",
     "WalletLedger",
     "Hold",
@@ -69,6 +75,7 @@ __all__ = [
     "SubscriptionHistory",
     "Service",
     "ServiceAssignment",
+    "ServiceDispute",
     "ProviderAvailability",
     "Rating",
     "SystemConfiguration",

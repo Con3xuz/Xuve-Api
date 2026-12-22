@@ -24,7 +24,12 @@ from application.services.wallet_service import (
     WalletServiceError,
 )
 from infrastructure.database import get_async_session
-from infrastructure.models.wallet import WalletWithdrawalRequest
+from infrastructure.models.wallet import (
+    Subscription,
+    SubscriptionHistory,
+    WalletLedger,
+    WalletWithdrawalRequest,
+)
 from infrastructure.repositories.user_repository import UserRepository
 from infrastructure.repositories.wallet_repository import WalletRepository
 from models.wallet_models import WalletHold, WalletRecharge, WalletWithdraw
@@ -602,6 +607,212 @@ async def get_wallet_holds(
         active_only=True,
         limit=100,
     )
+
+
+@router.get("/subscription")
+async def get_subscription_status(
+    user: dict = Depends(get_current_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Consulta el estado del pase operativo de 24h ($1 USD) para socios."""
+    import uuid  # noqa: PLC0415
+
+    user_uuid = uuid.UUID(str(user["user_id"]))
+    now = datetime.now(timezone.utc)
+
+    stmt_active = (
+        select(Subscription)
+        .where(
+            Subscription.user_id == user_uuid,
+            Subscription.status == "activa",
+        )
+        .order_by(Subscription.next_billing_at.desc())
+        .limit(1)
+    )
+    res_active = await session.execute(stmt_active)
+    active_sub = res_active.scalar_one_or_none()
+
+    stmt_total = select(func.count()).select_from(Subscription).where(
+        Subscription.user_id == user_uuid
+    )
+    total_subs = (await session.execute(stmt_total)).scalar_one() or 0
+
+    is_valid = False
+    remaining_hours = 0.0
+    expires_iso = None
+    plan_code = None
+
+    if active_sub and active_sub.next_billing_at:
+        exp_dt = active_sub.next_billing_at
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if exp_dt > now:
+            is_valid = True
+            expires_iso = exp_dt.isoformat()
+            plan_code = active_sub.plan_code
+            remaining_hours = round((exp_dt - now).total_seconds() / 3600.0, 1)
+
+    return {
+        "is_active": is_valid,
+        "plan_code": plan_code,
+        "expires_at": expires_iso,
+        "remaining_hours": remaining_hours,
+        "price_usd": 1.0,
+        "can_claim_trial": total_subs == 0,
+    }
+
+
+@router.post("/subscription/activate")
+async def activate_subscription(
+    user: dict = Depends(get_current_user),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Activa o extiende por 24 horas el pase operativo de socio ($1.00 USD desde Wallet, o prueba gratis inicial)."""
+    import uuid  # noqa: PLC0415
+
+    user_uuid = uuid.UUID(str(user["user_id"]))
+    now = datetime.now(timezone.utc)
+    wallet_repo = WalletRepository(session)
+
+    try:
+        wallet = await wallet_repo.get_wallet_by_user_id(
+            user_id=user_uuid,
+            wallet_type="principal",
+            for_update=True,
+        )
+        if not wallet:
+            wallet = await wallet_repo.create_wallet(
+                user_id=user_uuid,
+                wallet_type="principal",
+                currency_code="USD",
+            )
+
+        stmt_total = select(func.count()).select_from(Subscription).where(
+            Subscription.user_id == user_uuid
+        )
+        total_subs = (await session.execute(stmt_total)).scalar_one() or 0
+
+        stmt_active = (
+            select(Subscription)
+            .where(
+                Subscription.user_id == user_uuid,
+                Subscription.status == "activa",
+            )
+            .order_by(Subscription.next_billing_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        active_sub = (await session.execute(stmt_active)).scalar_one_or_none()
+
+        active_holds = await wallet_repo.get_active_holds_total(wallet_id=wallet.id)
+        available_balance = Decimal(str(wallet.balance)) - Decimal(str(active_holds))
+        daily_price = Decimal("1.00")
+
+        if total_subs == 0 and available_balance < daily_price:
+            # Conceder prueba de bienvenida de 7 días si aún no tiene saldo ni suscripción previa
+            new_expires = now + timedelta(days=7)
+            sub = Subscription(
+                user_id=user_uuid,
+                wallet_id=wallet.id,
+                plan_code="welcome_trial_7d",
+                status="activa",
+                amount=Decimal("0.00"),
+                billing_cycle="diaria",
+                started_at=now,
+                next_billing_at=new_expires,
+            )
+            session.add(sub)
+            await session.flush()
+            session.add(
+                SubscriptionHistory(
+                    subscription_id=sub.id,
+                    event_type="welcome_trial_activated",
+                    old_status=None,
+                    new_status="activa",
+                    notes="Prueba de bienvenida de 7 días activada",
+                )
+            )
+            await session.commit()
+            return {
+                "message": "Prueba gratuita de 7 días activada exitosamente",
+                "is_active": True,
+                "plan_code": sub.plan_code,
+                "charged_usd": 0.0,
+                "expires_at": new_expires.isoformat(),
+                "wallet_balance": float(wallet.balance),
+            }
+
+        if available_balance < daily_price:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Saldo disponible insuficiente (${available_balance:.2f} USD). Necesitas $1.00 USD para activar 24 horas.",
+            )
+
+        wallet.balance = Decimal(str(wallet.balance)) - daily_price
+        base_time = now
+        if active_sub and active_sub.next_billing_at:
+            exp_dt = active_sub.next_billing_at
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt > now:
+                base_time = exp_dt
+
+        new_expires = base_time + timedelta(hours=24)
+
+        if active_sub:
+            active_sub.next_billing_at = new_expires
+            active_sub.plan_code = "daily_partner_pass"
+            active_sub.amount = daily_price
+            sub = active_sub
+            event_type = "renewed_24h"
+        else:
+            sub = Subscription(
+                user_id=user_uuid,
+                wallet_id=wallet.id,
+                plan_code="daily_partner_pass",
+                status="activa",
+                amount=daily_price,
+                billing_cycle="diaria",
+                started_at=now,
+                next_billing_at=new_expires,
+            )
+            session.add(sub)
+            await session.flush()
+            event_type = "activated_24h"
+
+        ledger = WalletLedger(
+            wallet_id=wallet.id,
+            entry_type="SUBSCRIPTION_CHARGE",
+            amount=-daily_price,
+            reference_id=str(sub.id),
+            description="Pase operativo de socio (24 horas)",
+        )
+        session.add(ledger)
+        session.add(
+            SubscriptionHistory(
+                subscription_id=sub.id,
+                event_type=event_type,
+                old_status="activa" if active_sub else None,
+                new_status="activa",
+                notes="Cobro de $1.00 USD desde billetera principal",
+            )
+        )
+        await session.commit()
+    except HTTPException:
+        await session.rollback()
+        raise
+    except Exception as exc:
+        await session.rollback()
+        raise HTTPException(status_code=500, detail="Error al activar suscripción") from exc
+
+    return {
+        "message": "Pase operativo de 24 horas activado",
+        "is_active": True,
+        "plan_code": sub.plan_code,
+        "charged_usd": 1.0,
+        "expires_at": new_expires.isoformat(),
+        "wallet_balance": float(wallet.balance),
+    }
 
 
 @exchange_router.get("/exchange-rate")

@@ -59,6 +59,8 @@ class Service(Base):
         ),
         Index("ix_services_coverage_zone_id", "coverage_zone_id"),
         Index("ix_services_status_client_created_at", "status", "client_id", "created_at"),
+        Index("ix_services_assigned_driver_id_status", "assigned_driver_id", "status"),
+        Index("ix_services_client_id_created_at", "client_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -242,6 +244,7 @@ class Rating(Base):
         CheckConstraint("score >= 1 AND score <= 5", name="ck_ratings_score_range"),
         UniqueConstraint("service_id", "from_user_id", "to_user_id", name="uq_ratings_unique_pair"),
         Index("ix_ratings_service_id", "service_id"),
+        Index("ix_ratings_from_user_id", "from_user_id"),
         Index("ix_ratings_to_user_id", "to_user_id"),
         Index("ix_ratings_created_at", "created_at"),
     )
@@ -295,6 +298,7 @@ class ServiceDispute(Base):
         UniqueConstraint("service_id", name="uq_service_disputes_service_id"),
         Index("ix_service_disputes_service_id", "service_id"),
         Index("ix_service_disputes_complainant_id", "complainant_id"),
+        Index("ix_service_disputes_accused_id", "accused_id"),
         Index("ix_service_disputes_status", "status"),
         Index("ix_service_disputes_created_at", "created_at"),
     )

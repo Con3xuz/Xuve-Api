@@ -36,7 +36,7 @@ from routes.comercial_orders_routes import router as comercial_orders_router
 from routes.geo_routes import router as geo_router
 from routes.kyc_routes import router as kyc_router
 from routes.market_routes import router as market_router
-from routes.push_routes import router as push_router
+from routes.push_routes import notifications_router, router as push_router
 from routes.service_routes import router as service_router
 from routes.upload_routes import router as upload_router, uploads_router
 from routes.wallet_routes import exchange_router, router as wallet_router
@@ -202,6 +202,7 @@ app.include_router(chat_router, prefix="/api")
 app.include_router(upload_router, prefix="/api")    # POST /api/upload/image
 app.include_router(uploads_router, prefix="/api")  # GET  /api/uploads/{filename}
 app.include_router(push_router, prefix="/api")     # POST /api/push/token
+app.include_router(notifications_router, prefix="/api")  # GET /api/notifications
 app.include_router(trust_router, prefix="/api")    # POST /api/trust/...  (ratings, disputes, strikes)
 app.include_router(webhook_router, prefix="/api")  # POST /api/webhook/payment/pago-movil
 app.include_router(ws_router)                      # WS   /ws/chat/{id}  /ws/notifications
@@ -345,7 +346,7 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "Idempotency-Key", "X-MFA-Token"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "Idempotency-Key", "X-MFA-Token", "X-Refresh-Token"],
 )
 # Outermost layers — execution order (request): Security → TrustedHost → GlobalRateLimit → CORS → ...
 app.add_middleware(GlobalRateLimitMiddleware)

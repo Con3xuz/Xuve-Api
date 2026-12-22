@@ -9,6 +9,7 @@ import struct as _struct
 import time as _time
 import uuid
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ import jwt
 from dotenv import load_dotenv
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,8 +27,9 @@ from api.canonical_contract import (
     normalize_role_to_canonical_role,
 )
 from infrastructure.models.identity import User
+from infrastructure.models.market import DeliveryAssignment
 from infrastructure.models.mobility import Service
-from infrastructure.models.wallet import Subscription
+from infrastructure.models.wallet import Subscription, SubscriptionHistory
 from infrastructure.repositories.kyc_repository import KYCRepository
 from infrastructure.repositories.user_repository import UserRepository
 from infrastructure.repositories.wallet_repository import WalletRepository
@@ -48,7 +50,14 @@ JWT_SECRET = os.environ.get("JWT_SECRET")
 if not JWT_SECRET:
     raise ValueError("JWT_SECRET environment variable must be set for security.")
 
-GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID") or os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
+GOOGLE_CLIENT_ID = (
+    os.environ.get("GOOGLE_CLIENT_ID")
+    or os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
+    or os.environ.get("EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID")
+)
+SELF_SERVICE_OPERATIONAL_ROLES = frozenset({"cliente", "conductor", "repartidor", "comercio"})
+PARTNER_OPERATIONAL_ROLES = frozenset({"conductor", "repartidor", "comercio"})
+WELCOME_TRIAL_DAYS = 7
 
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_TTL_MINUTES = int(os.environ.get("JWT_ACCESS_TOKEN_TTL_MINUTES", "15"))
@@ -65,6 +74,18 @@ class AuthServiceError(Exception):
 
 
 class DuplicateEmailError(AuthServiceError):
+    pass
+
+
+class DuplicatePhoneError(AuthServiceError):
+    pass
+
+
+class AccountBannedError(AuthServiceError):
+    pass
+
+
+class RoleSwitchError(AuthServiceError):
     pass
 
 
@@ -158,6 +179,82 @@ class AuthService:
         }
         return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM), expires_at
 
+    async def _ensure_principal_wallet(self, user_id: uuid.UUID):
+        wallet_repository = WalletRepository(self.session)
+        existing_wallet = await wallet_repository.get_wallet_by_user_id(
+            user_id=user_id,
+            wallet_type="principal",
+            for_update=True,
+        )
+        if existing_wallet:
+            return existing_wallet
+        return await wallet_repository.create_wallet(
+            user_id=user_id,
+            wallet_type="principal",
+            currency_code="USD",
+        )
+
+    async def _ensure_role_assigned(self, user_id: uuid.UUID, role_name: str, description: str = ""):
+        role = await self.user_repository.get_role_by_name(role_name)
+        if not role:
+            role = await self.user_repository.create_role(
+                role_name,
+                description or f"Rol {role_name}",
+            )
+        await self.user_repository.assign_role(user_id, role.id)
+        return role
+
+    async def _ensure_partner_onboarding_defaults(
+        self,
+        *,
+        user_id: uuid.UUID,
+        wallet_id: uuid.UUID | None,
+        target_role: str,
+        sub_role: str | None = None,
+    ) -> None:
+        if target_role in {"conductor", "repartidor"}:
+            default_vtype = sub_role or ("mototaxi" if target_role == "conductor" else "moto_delivery")
+            await self.user_repository.upsert_driver_profile(
+                user_id=user_id,
+                vehicle_type=default_vtype,
+            )
+
+        if target_role in PARTNER_OPERATIONAL_ROLES:
+            stmt_any_sub = (
+                select(Subscription.id)
+                .where(Subscription.user_id == user_id)
+                .limit(1)
+            )
+            res_sub = await self.session.execute(stmt_any_sub)
+            if res_sub.scalar_one_or_none() is None:
+                now = datetime.now(timezone.utc)
+                trial = Subscription(
+                    user_id=user_id,
+                    wallet_id=wallet_id,
+                    plan_code="welcome_trial_7d",
+                    status="activa",
+                    amount=Decimal("0.00"),
+                    billing_cycle="diaria",
+                    started_at=now,
+                    next_billing_at=now + timedelta(days=WELCOME_TRIAL_DAYS),
+                )
+                self.session.add(trial)
+                await self.session.flush()
+                self.session.add(
+                    SubscriptionHistory(
+                        subscription_id=trial.id,
+                        event_type="welcome_trial_activated",
+                        old_status=None,
+                        new_status="activa",
+                        notes=f"Pase de bienvenida de {WELCOME_TRIAL_DAYS} días activado automáticamente",
+                    )
+                )
+                await self.session.flush()
+
+    @staticmethod
+    def _is_user_banned(user: User) -> bool:
+        return bool(getattr(user, "is_banned", False)) or int(getattr(user, "strikes", 0) or 0) >= 3
+
     async def register_user(
         self,
         *,
@@ -166,22 +263,26 @@ class AuthService:
         name: str,
         phone: str | None,
         role: str | None = None,
-        cedula: str | None = None,
-        pago_movil_bank: str | None = None,
+        sub_role: str | None = None,
         user_agent: str | None = None,
         ip_address: str | None = None,
     ) -> dict[str, Any]:
         _ = user_agent
         _ = ip_address
         normalized_email = email.strip().lower()
+        normalized_phone = phone.strip() if isinstance(phone, str) and phone.strip() else None
+        target_role = self._to_canonical_role((role or DEFAULT_ROLE_NAME).strip().lower())
+        if target_role not in SELF_SERVICE_OPERATIONAL_ROLES:
+            target_role = DEFAULT_ROLE_NAME
+
         existing = await self.user_repository.get_user_by_email(normalized_email)
         if existing:
             raise DuplicateEmailError("Email already registered")
 
-        requested_role = (role or DEFAULT_ROLE_NAME).strip().lower()
-        target_role_name = (
-            "conductor" if requested_role in {"conductor", "socio_conductor"} else DEFAULT_ROLE_NAME
-        )
+        if normalized_phone:
+            existing_phone = await self.user_repository.get_user_by_phone(normalized_phone)
+            if existing_phone:
+                raise DuplicatePhoneError("Este número de teléfono ya está registrado en otra cuenta")
 
         try:
             password_hash = self.hash_password(password)
@@ -192,44 +293,31 @@ class AuthService:
                 email=normalized_email,
                 password_hash=password_hash,
                 full_name=name,
-                phone=phone,
+                phone=normalized_phone,
                 is_active=auto_activate,
+                active_role=target_role,
+                sub_role=sub_role,
             )
-            if cedula and cedula.strip():
-                user.cedula = cedula.strip()
-            if pago_movil_bank and pago_movil_bank.strip():
-                user.pago_movil_bank = pago_movil_bank.strip()
 
-            base_role = await self.user_repository.get_role_by_name(target_role_name)
-            if not base_role:
-                role_desc = (
-                    "Rol para socios conductores"
-                    if target_role_name == "conductor"
-                    else "Rol base para clientes"
-                )
-                base_role = await self.user_repository.create_role(
-                    target_role_name,
-                    role_desc,
-                )
-            await self.user_repository.assign_role(user.id, base_role.id)
+            await self._ensure_role_assigned(user.id, DEFAULT_ROLE_NAME, "Rol base para clientes")
+            if target_role != DEFAULT_ROLE_NAME:
+                await self._ensure_role_assigned(user.id, target_role, f"Rol operativo {target_role}")
 
-            wallet_repository = WalletRepository(self.session)
-            existing_wallet = await wallet_repository.get_wallet_by_user_id(
+            wallet = await self._ensure_principal_wallet(user.id)
+            await self._ensure_partner_onboarding_defaults(
                 user_id=user.id,
-                wallet_type="principal",
-                for_update=True,
+                wallet_id=wallet.id if wallet else None,
+                target_role=target_role,
+                sub_role=sub_role,
             )
-            if not existing_wallet:
-                await wallet_repository.create_wallet(
-                    user_id=user.id,
-                    wallet_type="principal",
-                    currency_code="USD",
-                )
             await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()
-            if "uq_users_email" in str(exc).lower() or "users_email_key" in str(exc).lower():
+            lower_msg = str(exc).lower()
+            if "uq_users_email" in lower_msg or "users_email_key" in lower_msg:
                 raise DuplicateEmailError("Email already registered") from exc
+            if "uq_users_phone" in lower_msg or "users_phone_key" in lower_msg:
+                raise DuplicatePhoneError("Este número de teléfono ya está registrado en otra cuenta") from exc
             raise
         except Exception:
             await self.session.rollback()
@@ -241,6 +329,7 @@ class AuthService:
         return {
             "user_id": str(refreshed.id),
             "email": refreshed.email,
+            "role": target_role,
             "registered": True,
         }
 
@@ -255,6 +344,11 @@ class AuthService:
         user = await self.user_repository.get_user_by_email(email.strip().lower())
         if not user or not self.verify_password(password, user.password_hash):
             raise InvalidCredentialsError("Invalid credentials")
+        if self._is_user_banned(user):
+            raise AccountBannedError(
+                getattr(user, "ban_reason", None)
+                or "Tu cuenta ha sido suspendida por incumplimiento de normas."
+            )
         if not user.is_active:
             if os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() == "true":
                 # Surface a distinct error so clients can prompt the user to verify their email,
@@ -268,6 +362,7 @@ class AuthService:
         refresh_token, refresh_expires_at = self._create_refresh_token(str(user.id), api_role)
 
         try:
+            await self._ensure_principal_wallet(user.id)
             await self.user_repository.create_session(
                 user_id=user.id,
                 session_token=self._hash_token(refresh_token),
@@ -275,14 +370,12 @@ class AuthService:
                 user_agent=user_agent,
                 ip_address=ip_address,
             )
-            target_user_id = user.id
             await self.session.commit()
-            self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
 
-        refreshed = await self.user_repository.get_user_by_id(target_user_id)
+        refreshed = await self.user_repository.get_user_by_id(user.id)
         if not refreshed:
             raise UserNotFoundError("User not found")
         return await self._serialize_user(refreshed), access_token, refresh_token
@@ -294,17 +387,28 @@ class AuthService:
         user_agent: str | None = None,
         ip_address: str | None = None,
     ) -> tuple[dict[str, Any], str, str]:
-        if not GOOGLE_CLIENT_ID:
+        allowed_client_ids = [
+            cid.strip()
+            for cid in (GOOGLE_CLIENT_ID or "").split(",")
+            if cid.strip()
+        ]
+        if not allowed_client_ids:
             raise AuthenticationError("Invalid session (Server configuration error)")
 
-        try:
-            id_info = id_token.verify_oauth2_token(
-                session_id,
-                google_requests.Request(),
-                GOOGLE_CLIENT_ID,
-            )
-        except ValueError as exc:
-            raise AuthenticationError("Invalid session token") from exc
+        id_info = None
+        last_exc: Exception | None = None
+        for client_id in allowed_client_ids:
+            try:
+                id_info = id_token.verify_oauth2_token(
+                    session_id,
+                    google_requests.Request(),
+                    client_id,
+                )
+                break
+            except ValueError as exc:
+                last_exc = exc
+        if id_info is None:
+            raise AuthenticationError("Invalid session token") from last_exc
 
         if not id_info.get("email_verified"):
             raise AuthenticationError("Google account email not verified")
@@ -312,18 +416,24 @@ class AuthService:
         email = str(id_info.get("email", "")).strip().lower()
         if not email:
             raise AuthenticationError("Invalid session token")
+        picture_url = str(id_info.get("picture", "")).strip() or None
 
         try:
             user = await self.user_repository.get_user_by_email(email)
+            if user and self._is_user_banned(user):
+                raise AccountBannedError(
+                    getattr(user, "ban_reason", None)
+                    or "Tu cuenta ha sido suspendida por incumplimiento de normas."
+                )
             if user and not user.is_active:
                 if os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() == "true":
-                    # An unverified local registration exists for this email.
-                    # Linking via Google would allow account takeover — block it.
                     raise UnverifiedAccountError(
                         "Esta cuenta fue registrada localmente y aún no ha sido verificada. "
                         "Por favor verifica tu cuenta local antes de iniciar sesión con Google."
                     )
                 user.is_active = True
+            if user and picture_url and not getattr(user, "avatar_url", None):
+                user.avatar_url = picture_url
             if not user:
                 user = await self.user_repository.create_user(
                     email=email,
@@ -331,14 +441,12 @@ class AuthService:
                     full_name=id_info.get("name", ""),
                     phone=None,
                     is_active=True,
+                    active_role=DEFAULT_ROLE_NAME,
+                    avatar_url=picture_url,
                 )
-                base_role = await self.user_repository.get_role_by_name(DEFAULT_ROLE_NAME)
-                if not base_role:
-                    base_role = await self.user_repository.create_role(
-                        DEFAULT_ROLE_NAME,
-                        "Rol base para clientes",
-                    )
-                await self.user_repository.assign_role(user.id, base_role.id)
+                await self._ensure_role_assigned(user.id, DEFAULT_ROLE_NAME, "Rol base para clientes")
+
+            await self._ensure_principal_wallet(user.id)
 
             role_name = await self._resolve_primary_role(user)
             api_role = self._to_canonical_role(role_name)
@@ -355,74 +463,12 @@ class AuthService:
                 user_agent=user_agent,
                 ip_address=ip_address,
             )
-            target_user_id = user.id
             await self.session.commit()
-            self.session.expire_all()
         except Exception:
             await self.session.rollback()
             raise
 
-        refreshed = await self.user_repository.get_user_by_id(target_user_id)
-        if not refreshed:
-            raise UserNotFoundError("User not found")
-        return await self._serialize_user(refreshed), access_token, refresh_token
-
-    async def switch_user_role(
-        self,
-        *,
-        user_id: str,
-        target_role: str,
-        user_agent: str | None = None,
-        ip_address: str | None = None,
-    ) -> tuple[dict[str, Any], str, str]:
-        normalized = target_role.strip().lower()
-        if normalized not in {"cliente", "conductor"}:
-            raise AuthServiceError("Rol inválido para cambio de modo")
-
-        user_uuid = self._parse_uuid(user_id)
-        user = await self.user_repository.get_user_by_id(user_uuid)
-        if not user:
-            raise UserNotFoundError("User not found")
-
-        try:
-            role_obj = await self.user_repository.get_role_by_name(normalized)
-            if not role_obj:
-                role_desc = (
-                    "Rol para socios conductores"
-                    if normalized == "conductor"
-                    else "Rol base para clientes"
-                )
-                role_obj = await self.user_repository.create_role(normalized, role_desc)
-
-            # Keep only the selected active mode among cliente/conductor so primary role resolves cleanly
-            for existing_ur in list(user.user_roles or []):
-                if existing_ur.role and existing_ur.role.name in {"cliente", "user", "conductor", "socio_conductor"}:
-                    if existing_ur.role_id != role_obj.id:
-                        await self.session.delete(existing_ur)
-            await self.session.flush()
-            await self.user_repository.assign_role(user.id, role_obj.id)
-
-            api_role = self._to_canonical_role(normalized)
-            access_token = self.create_access_token(str(user.id), api_role)
-            refresh_token, refresh_expires_at = self._create_refresh_token(
-                str(user.id),
-                api_role,
-            )
-            await self.user_repository.create_session(
-                user_id=user.id,
-                session_token=self._hash_token(refresh_token),
-                expires_at=refresh_expires_at,
-                user_agent=user_agent,
-                ip_address=ip_address,
-            )
-            target_user_id = user.id
-            await self.session.commit()
-            self.session.expire_all()
-        except Exception:
-            await self.session.rollback()
-            raise
-
-        refreshed = await self.user_repository.get_user_by_id(target_user_id)
+        refreshed = await self.user_repository.get_user_by_id(user.id)
         if not refreshed:
             raise UserNotFoundError("User not found")
         return await self._serialize_user(refreshed), access_token, refresh_token
@@ -448,7 +494,7 @@ class AuthService:
             raise InvalidRefreshTokenError("Refresh session not found")
         if session_row.revoked_at is not None or session_row.expires_at < now:
             raise InvalidRefreshTokenError("Refresh token expired")
-        if not session_row.user or not session_row.user.is_active:
+        if not session_row.user or not session_row.user.is_active or self._is_user_banned(session_row.user):
             raise InvalidRefreshTokenError("User not found")
 
         try:
@@ -550,16 +596,89 @@ class AuthService:
         user_id = payload.get("sub") or payload.get("user_id")
         user_uuid = self._parse_uuid(user_id)
         user = await self.user_repository.get_user_by_id(user_uuid)
-        if not user or not user.is_active:
+        if not user or not user.is_active or self._is_user_banned(user):
             raise AuthenticationError("User not found")
         return await self._serialize_user(user)
 
-    async def update_profile(
+    async def switch_active_role(
         self,
         *,
         user_id: str,
-        name: str | None = None,
-        phone: str | None = None,
+        target_role: str,
+        sub_role: str | None = None,
+        user_agent: str | None = None,
+        ip_address: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
+        user_uuid = self._parse_uuid(user_id)
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user or not user.is_active or self._is_user_banned(user):
+            raise UserNotFoundError("User not found")
+
+        canonical_target = self._to_canonical_role(target_role.strip().lower())
+        existing_roles = {
+            self._to_canonical_role(rn)
+            for rn in await self.user_repository.list_user_role_names(user)
+        }
+        if (
+            canonical_target not in SELF_SERVICE_OPERATIONAL_ROLES
+            and canonical_target not in existing_roles
+        ):
+            raise RoleSwitchError(f"No tienes permiso para activar el rol '{canonical_target}'")
+
+        try:
+            await self._ensure_role_assigned(user.id, DEFAULT_ROLE_NAME, "Rol base para clientes")
+            if canonical_target not in existing_roles:
+                await self._ensure_role_assigned(
+                    user.id,
+                    canonical_target,
+                    f"Rol operativo {canonical_target}",
+                )
+
+            user.active_role = canonical_target
+            if sub_role is not None:
+                user.sub_role = sub_role
+
+            wallet = await self._ensure_principal_wallet(user.id)
+            await self._ensure_partner_onboarding_defaults(
+                user_id=user.id,
+                wallet_id=wallet.id if wallet else None,
+                target_role=canonical_target,
+                sub_role=sub_role,
+            )
+
+            access_token = self.create_access_token(str(user.id), canonical_target)
+            refresh_token, refresh_expires_at = self._create_refresh_token(
+                str(user.id),
+                canonical_target,
+            )
+            await self.user_repository.create_session(
+                user_id=user.id,
+                session_token=self._hash_token(refresh_token),
+                expires_at=refresh_expires_at,
+                user_agent=user_agent,
+                ip_address=ip_address,
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        refreshed = await self.user_repository.get_user_by_id(user.id)
+        if not refreshed:
+            raise UserNotFoundError("User not found")
+        return await self._serialize_user(refreshed), access_token, refresh_token
+
+    async def update_driver_profile(
+        self,
+        *,
+        user_id: str,
+        vehicle_type: str | None = None,
+        plate_number: str | None = None,
+        vehicle_brand: str | None = None,
+        vehicle_model: str | None = None,
+        vehicle_year: int | None = None,
+        vehicle_color: str | None = None,
+        license_category: str | None = None,
     ) -> dict[str, Any]:
         user_uuid = self._parse_uuid(user_id)
         user = await self.user_repository.get_user_by_id(user_uuid)
@@ -567,38 +686,101 @@ class AuthService:
             raise UserNotFoundError("User not found")
 
         try:
-            updated = await self.user_repository.update_user_profile(
-                user,
-                full_name=name if name is not None else None,
-                phone=phone if phone is not None else None,
+            await self.user_repository.upsert_driver_profile(
+                user_id=user.id,
+                vehicle_type=vehicle_type,
+                plate_number=plate_number,
+                vehicle_brand=vehicle_brand,
+                vehicle_model=vehicle_model,
+                vehicle_year=vehicle_year,
+                vehicle_color=vehicle_color,
+                license_category=license_category,
             )
+            if vehicle_type:
+                user.sub_role = vehicle_type
             await self.session.commit()
         except Exception:
             await self.session.rollback()
             raise
 
-        return await self._serialize_user(updated)
+        refreshed = await self.user_repository.get_user_by_id(user.id)
+        if not refreshed:
+            raise UserNotFoundError("User not found")
+        return await self._serialize_user(refreshed)
 
-    @staticmethod
-    def _pick_primary_role(role_names: list[str]) -> str:
-        if not role_names:
-            return DEFAULT_ROLE_NAME
-        for name in role_names:
-            if name and name not in {DEFAULT_ROLE_NAME, "user"}:
-                return name
-        return role_names[0]
+    async def update_profile(
+        self,
+        *,
+        user_id: str,
+        name: str | None = None,
+        phone: str | None = None,
+        avatar_url: str | None = None,
+    ) -> dict[str, Any]:
+        user_uuid = self._parse_uuid(user_id)
+        user = await self.user_repository.get_user_by_id(user_uuid)
+        if not user:
+            raise UserNotFoundError("User not found")
+
+        normalized_phone = phone.strip() if isinstance(phone, str) and phone.strip() else None
+        if normalized_phone and normalized_phone != user.phone:
+            existing_phone = await self.user_repository.get_user_by_phone(normalized_phone)
+            if existing_phone and existing_phone.id != user.id:
+                raise DuplicatePhoneError("Este número de teléfono ya está registrado en otra cuenta")
+
+        try:
+            updated = await self.user_repository.update_user_profile(
+                user,
+                full_name=name if name is not None else None,
+                phone=normalized_phone if phone is not None else None,
+                avatar_url=avatar_url if avatar_url is not None else None,
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            if "uq_users_phone" in str(exc).lower() or "users_phone_key" in str(exc).lower():
+                raise DuplicatePhoneError("Este número de teléfono ya está registrado en otra cuenta") from exc
+            raise
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        refreshed = await self.user_repository.get_user_by_id(updated.id)
+        return await self._serialize_user(refreshed or updated)
 
     async def _resolve_primary_role(self, user: User) -> str:
         role_names = await self.user_repository.list_user_role_names(user)
-        return self._pick_primary_role(role_names)
+        canonical_names = [self._to_canonical_role(rn) for rn in role_names if rn]
+        active = getattr(user, "active_role", None)
+        if active:
+            canonical_active = self._to_canonical_role(active)
+            if not canonical_names or canonical_active in canonical_names:
+                return canonical_active
+        for preferred in ("admin", "admin_ops", "admin_kyc", "conductor", "repartidor", "comercio"):
+            if preferred in canonical_names:
+                return preferred
+        if canonical_names:
+            return canonical_names[0]
+        return DEFAULT_ROLE_NAME
 
     async def _serialize_user(self, user: User) -> dict[str, Any]:
-        role_names = [
-            ur.role.name
-            for ur in (user.user_roles or [])
-            if ur and ur.role and ur.role.name
-        ]
-        role_name = self._pick_primary_role(role_names)
+        role_names: list[str] = []
+        if user.user_roles:
+            for ur in user.user_roles:
+                if ur and ur.role and ur.role.name:
+                    cn = self._to_canonical_role(ur.role.name)
+                    if cn not in role_names:
+                        role_names.append(cn)
+        if DEFAULT_ROLE_NAME not in role_names:
+            role_names.insert(0, DEFAULT_ROLE_NAME)
+
+        active_attr = getattr(user, "active_role", None)
+        if active_attr:
+            primary_role = self._to_canonical_role(active_attr)
+            if primary_role not in role_names:
+                role_names.append(primary_role)
+        else:
+            non_client = [r for r in role_names if r != DEFAULT_ROLE_NAME]
+            primary_role = non_client[0] if non_client else DEFAULT_ROLE_NAME
 
         wallet_repo = WalletRepository(self.session)
         wallet = await wallet_repo.get_wallet_by_user_id(
@@ -624,12 +806,20 @@ class AuthService:
             else "none"
         )
 
-        stmt = select(func.count()).select_from(Service).where(
-            Service.client_id == user.id,
+        stmt_rides = select(func.count()).select_from(Service).where(
+            or_(Service.client_id == user.id, Service.assigned_driver_id == user.id),
             Service.status == "finalizado",
         )
-        result = await self.session.execute(stmt)
-        total_trips: int = result.scalar_one() or 0
+        result_rides = await self.session.execute(stmt_rides)
+        ride_trips: int = result_rides.scalar_one() or 0
+
+        stmt_deliv = select(func.count()).select_from(DeliveryAssignment).where(
+            DeliveryAssignment.driver_id == user.id,
+            DeliveryAssignment.status == "entregada",
+        )
+        result_deliv = await self.session.execute(stmt_deliv)
+        delivery_trips: int = result_deliv.scalar_one() or 0
+        total_trips = ride_trips + delivery_trips
 
         stmt_sub = (
             select(Subscription.next_billing_at)
@@ -643,20 +833,54 @@ class AuthService:
         result_sub = await self.session.execute(stmt_sub)
         sub_expires: datetime | None = result_sub.scalar_one_or_none()
 
+        driver_prof = None
+        try:
+            from sqlalchemy import inspect as _sa_inspect
+            if "driver_profile" not in _sa_inspect(user).unloaded:
+                driver_prof = user.driver_profile
+        except Exception:
+            driver_prof = None
+
+        vehicle_data = None
+        if driver_prof is not None:
+            vehicle_data = {
+                "vehicle_type": driver_prof.vehicle_type,
+                "plate_number": driver_prof.plate_number,
+                "vehicle_brand": driver_prof.vehicle_brand,
+                "vehicle_model": driver_prof.vehicle_model,
+                "vehicle_year": driver_prof.vehicle_year,
+                "vehicle_color": driver_prof.vehicle_color,
+                "license_category": driver_prof.license_category,
+                "is_verified": bool(driver_prof.is_verified),
+            }
+
+        raw_rating = getattr(user, "rating_avg", None)
+        avg_rating = float(raw_rating) if raw_rating is not None else 5.0
+
         return {
             "user_id": str(user.id),
             "email": user.email,
             "name": user.full_name or "",
             "phone": user.phone,
-            "picture": None,
-            "role": self._to_canonical_role(role_name),
-            "sub_role": None,
+            "picture": getattr(user, "avatar_url", None),
+            "role": primary_role,
+            "roles": role_names,
+            "sub_role": getattr(user, "sub_role", None) or (driver_prof.vehicle_type if driver_prof else None),
             "wallet_balance": wallet_balance,
             "wallet_held": wallet_held,
-            "status": "active" if user.is_active else "inactive",
+            "status": "banned" if self._is_user_banned(user) else ("active" if user.is_active else "inactive"),
             "kyc_status": kyc_status,
-            "avg_rating": 5.0,
+            "avg_rating": round(avg_rating, 2),
+            "total_ratings": int(getattr(user, "total_ratings", 0) or 0),
+            "strikes": int(getattr(user, "strikes", 0) or 0),
             "total_trips": total_trips,
+            "pago_movil": {
+                "phone": user.phone,
+                "bank": getattr(user, "pago_movil_bank", None),
+                "cedula": user.cedula,
+                "cedula_last4": getattr(user, "cedula_last4", None),
+            },
+            "vehicle": vehicle_data,
             "subscription_expires_at": sub_expires.isoformat() if sub_expires else None,
             "created_at": user.created_at.isoformat() if user.created_at else None,
         }

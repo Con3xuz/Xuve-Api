@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -21,13 +21,27 @@ class MarketRepository:
         owner_id: uuid.UUID,
         name: str,
         description: str | None = None,
+        category: str = "general",
+        address: str | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+        phone: str | None = None,
+        image_url: str | None = None,
         is_active: bool = True,
+        is_open: bool = True,
     ) -> Store:
         store = Store(
             owner_id=owner_id,
             name=name,
             description=description,
+            category=category or "general",
+            address=address,
+            lat=lat,
+            lon=lon,
+            phone=phone,
+            image_url=image_url,
             is_active=is_active,
+            is_open=is_open,
         )
         self.session.add(store)
         await self.session.flush()
@@ -78,6 +92,9 @@ class MarketRepository:
         name: str,
         description: str | None,
         price: Decimal,
+        category: str | None = None,
+        image_url: str | None = None,
+        stock: int | None = None,
         is_available: bool = True,
     ) -> Product:
         product = Product(
@@ -85,6 +102,9 @@ class MarketRepository:
             sku=sku,
             name=name,
             description=description,
+            category=category,
+            image_url=image_url,
+            stock=stock,
             price=price,
             is_available=is_available,
         )
@@ -161,6 +181,10 @@ class MarketRepository:
         delivery_fee: Decimal,
         total_amount: Decimal,
         delivery_address: str | None,
+        delivery_lat: float | None = None,
+        delivery_lon: float | None = None,
+        delivery_reference: str | None = None,
+        payment_method: str = "pago_movil",
         notes: str | None = None,
         status: str = "creada",
     ) -> Order:
@@ -172,6 +196,10 @@ class MarketRepository:
             delivery_fee=delivery_fee,
             total_amount=total_amount,
             delivery_address=delivery_address,
+            delivery_lat=delivery_lat,
+            delivery_lon=delivery_lon,
+            delivery_reference=delivery_reference,
+            payment_method=payment_method,
             notes=notes,
         )
         self.session.add(order)
@@ -216,7 +244,7 @@ class MarketRepository:
         order_id: uuid.UUID,
         accepted_driver_id: uuid.UUID,
     ) -> None:
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         assignments = await self.list_delivery_assignments_for_order(order_id=order_id)
         for assignment in assignments:
             if assignment.driver_id == accepted_driver_id:
@@ -355,7 +383,7 @@ class MarketRepository:
     async def list_pending_delivery_orders(self, *, limit: int = 50) -> list[Order]:
         stmt = (
             select(Order)
-            .where(Order.status.in_(("aceptada", "preparando")))
+            .where(Order.status.in_(("aceptada", "pagado_comercio", "preparando")))
             .options(selectinload(Order.items))
             .order_by(Order.created_at.desc())
             .limit(limit)

@@ -419,6 +419,8 @@ class TrustService:
             was_banned = new_strikes >= STRIKE_AUTO_BAN_THRESHOLD
             if was_banned:
                 user.is_active = False
+                user.is_banned = True
+                user.ban_reason = reason
                 # Revocar todas las sesiones activas
                 await self.session.execute(
                     update(UserSession)

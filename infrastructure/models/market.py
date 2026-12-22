@@ -6,6 +6,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -26,7 +27,10 @@ class Store(Base):
     __tablename__ = "stores"
     __table_args__ = (
         UniqueConstraint("owner_id", "name", name="uq_stores_owner_name"),
+        CheckConstraint("lat IS NULL OR (lat >= -90 AND lat <= 90)", name="ck_stores_lat_range"),
+        CheckConstraint("lon IS NULL OR (lon >= -180 AND lon <= 180)", name="ck_stores_lon_range"),
         Index("ix_stores_owner_id", "owner_id"),
+        Index("ix_stores_category_is_active", "category", "is_active"),
         Index("ix_stores_created_at", "created_at"),
     )
 
@@ -40,7 +44,18 @@ class Store(Base):
     )
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default=text("'general'")
+    )
+    address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true")
+    )
+    is_open: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
     created_at: Mapped[datetime] = mapped_column(
@@ -76,6 +91,7 @@ class Product(Base):
     __tablename__ = "products"
     __table_args__ = (
         CheckConstraint("price >= 0", name="ck_products_price_non_negative"),
+        CheckConstraint("stock IS NULL OR stock >= 0", name="ck_products_stock_non_negative"),
         UniqueConstraint("store_id", "sku", name="uq_products_store_sku"),
         Index("ix_products_store_id", "store_id"),
         Index("ix_products_created_at", "created_at"),
@@ -92,6 +108,9 @@ class Product(Base):
     sku: Mapped[str] = mapped_column(String(80), nullable=False)
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    stock: Mapped[int | None] = mapped_column(Integer, nullable=True)
     price: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
     is_available: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
@@ -120,6 +139,14 @@ class Order(Base):
         CheckConstraint("subtotal >= 0", name="ck_orders_subtotal_non_negative"),
         CheckConstraint("delivery_fee >= 0", name="ck_orders_delivery_fee_non_negative"),
         CheckConstraint("total_amount >= 0", name="ck_orders_total_amount_non_negative"),
+        CheckConstraint(
+            "delivery_lat IS NULL OR (delivery_lat >= -90 AND delivery_lat <= 90)",
+            name="ck_orders_delivery_lat_range",
+        ),
+        CheckConstraint(
+            "delivery_lon IS NULL OR (delivery_lon >= -180 AND delivery_lon <= 180)",
+            name="ck_orders_delivery_lon_range",
+        ),
         Index(
             "ix_orders_status_store_client_created_at",
             "status",
@@ -155,6 +182,13 @@ class Order(Base):
         Numeric(18, 2), nullable=False, server_default=text("0")
     )
     delivery_address: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    delivery_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delivery_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delivery_reference: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payment_method: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default=text("'pago_movil'")
+    )
+    payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -183,6 +217,7 @@ class OrderItem(Base):
         CheckConstraint("unit_price >= 0", name="ck_order_items_unit_price_non_negative"),
         CheckConstraint("quantity > 0", name="ck_order_items_quantity_positive"),
         Index("ix_order_items_order_id", "order_id"),
+        Index("ix_order_items_product_id", "product_id"),
         Index("ix_order_items_created_at", "created_at"),
     )
 

@@ -5,6 +5,7 @@ from decimal import Decimal
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -49,6 +50,13 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true")
     )
+    is_banned: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    ban_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    active_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    sub_role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     # Sistema de confianza P2P
     strikes: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0")
@@ -104,6 +112,11 @@ class User(Base):
     )
     uploads: Mapped[list["UserUpload"]] = relationship(
         back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    driver_profile: Mapped["DriverProfile | None"] = relationship(
+        back_populates="user",
+        uselist=False,
         cascade="all, delete-orphan",
     )
 
@@ -163,6 +176,7 @@ class UserRole(Base):
     __tablename__ = "user_roles"
     __table_args__ = (
         UniqueConstraint("user_id", "role_id", name="uq_user_roles_user_role"),
+        Index("ix_user_roles_role_id", "role_id"),
         Index("ix_user_roles_created_at", "created_at"),
     )
 
@@ -287,3 +301,48 @@ class UserUpload(Base):
     )
 
     user: Mapped["User"] = relationship(back_populates="uploads")
+
+
+class DriverProfile(Base):
+    """Perfil operativo de conductor o repartidor (vehículo, placa, licencia)."""
+
+    __tablename__ = "driver_profiles"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_driver_profiles_user_id"),
+        CheckConstraint(
+            "vehicle_year IS NULL OR (vehicle_year >= 1980 AND vehicle_year <= 2100)",
+            name="ck_driver_profiles_vehicle_year",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    vehicle_type: Mapped[str] = mapped_column(
+        String(40), nullable=False, server_default=text("'mototaxi'")
+    )
+    plate_number: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    vehicle_brand: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    vehicle_model: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    vehicle_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vehicle_color: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    license_category: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    is_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    user: Mapped["User"] = relationship(back_populates="driver_profile")

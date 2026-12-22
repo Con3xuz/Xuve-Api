@@ -78,7 +78,7 @@ async def get_active_orders(
     try:
         orders = await market_service.list_orders_for_store_owner(
             owner_user_id=user["user_id"],
-            statuses=["aceptada", "preparando", "recogida"],
+            statuses=["aceptada", "pagado_comercio", "preparando", "recogida"],
             limit=100,
         )
     except Exception as exc:
@@ -97,7 +97,7 @@ async def get_order_history(
     try:
         orders = await market_service.list_orders_for_store_owner(
             owner_user_id=user["user_id"],
-            statuses=["entregada", "cancelada"],
+            statuses=["entregada", "completada", "en_disputa", "cancelada"],
             limit=limit,
         )
     except Exception as exc:
@@ -204,6 +204,54 @@ async def confirm_payment(
     }
 
 
+@router.post("/{order_id}/preparing")
+async def mark_preparing(
+    order_id: str,
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_commerce_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Acceso denegado")
+    try:
+        result = await market_service.mark_order_preparing(
+            order_id=order_id,
+            actor_user_id=user["user_id"],
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {
+        "message": "Pedido en preparación",
+        "order_id": order_id,
+        "new_status": result["order"]["status"],
+        "order": result["order"],
+    }
+
+
+@router.post("/{order_id}/reject")
+async def reject_store_order(
+    order_id: str,
+    reason: str | None = None,
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_commerce_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Acceso denegado")
+    try:
+        result = await market_service.reject_order(
+            order_id=order_id,
+            actor_user_id=user["user_id"],
+            reason=reason,
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {
+        "message": "Pedido cancelado",
+        "order_id": order_id,
+        "new_status": result["order"]["status"],
+        "order": result["order"],
+    }
+
+
 @router.get("/stats/today")
 async def get_today_stats(
     user: dict = Depends(get_current_user),
@@ -234,16 +282,17 @@ async def get_today_stats(
         except ValueError:
             continue
 
+    completed_statuses = {"entregada", "completada"}
     stats = {
         "pending": len([o for o in today_orders if o.get("status") == "creada"]),
         "preparing": len(
-            [o for o in today_orders if o.get("status") in {"aceptada", "preparando", "recogida"}]
+            [o for o in today_orders if o.get("status") in {"aceptada", "pagado_comercio", "preparando", "recogida"}]
         ),
-        "completed": len([o for o in today_orders if o.get("status") == "entregada"]),
+        "completed": len([o for o in today_orders if o.get("status") in completed_statuses]),
         "cancelled": len([o for o in today_orders if o.get("status") == "cancelada"]),
         "total_orders": len(today_orders),
         "total_revenue": float(
-            sum((float(o.get("subtotal", 0.0)) for o in today_orders if o.get("status") == "entregada"))
+            sum((float(o.get("subtotal", 0.0)) for o in today_orders if o.get("status") in completed_statuses))
         ),
     }
     return stats

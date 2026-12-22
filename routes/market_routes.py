@@ -58,6 +58,12 @@ class DisputeRequest(BaseModel):
 class StoreCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
     description: str | None = Field(default=None, max_length=500)
+    category: str = Field(default="general", max_length=64)
+    address: str | None = Field(default=None, max_length=300)
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
+    phone: str | None = Field(default=None, max_length=32)
+    image_url: str | None = Field(default=None, max_length=1024)
 
     @field_validator("name", mode="before")
     @classmethod
@@ -71,7 +77,7 @@ class StoreCreateRequest(BaseModel):
             raise ValueError("Nombre de tienda contiene caracteres no permitidos")
         return normalized
 
-    @field_validator("description", mode="before")
+    @field_validator("description", "category", "address", "phone", mode="before")
     @classmethod
     def sanitize_description(cls, value: str | None) -> str | None:
         if value is None:
@@ -80,9 +86,33 @@ class StoreCreateRequest(BaseModel):
         if not normalized:
             return None
         if CONTROL_CHARS_PATTERN.search(normalized):
-            raise ValueError("Descripción contiene caracteres no permitidos")
+            raise ValueError("Texto contiene caracteres no permitidos")
         if "<" in normalized or ">" in normalized:
-            raise ValueError("Descripción contiene caracteres no permitidos")
+            raise ValueError("Texto contiene caracteres no permitidos")
+        return normalized
+
+
+class StoreUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=150)
+    description: str | None = Field(default=None, max_length=500)
+    category: str | None = Field(default=None, max_length=64)
+    address: str | None = Field(default=None, max_length=300)
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    lng: float | None = Field(default=None, ge=-180, le=180)
+    phone: str | None = Field(default=None, max_length=32)
+    image_url: str | None = Field(default=None, max_length=1024)
+    is_open: bool | None = None
+
+    @field_validator("name", "description", "category", "address", "phone", mode="before")
+    @classmethod
+    def sanitize_opt_fields(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(str(value).strip().split())
+        if not normalized:
+            return None
+        if CONTROL_CHARS_PATTERN.search(normalized) or "<" in normalized or ">" in normalized:
+            raise ValueError("Texto contiene caracteres no permitidos")
         return normalized
 
 
@@ -99,6 +129,9 @@ class ProductCreateRequest(BaseModel):
     price_usd: float = Field(..., gt=0)
     sku: str | None = Field(default=None, max_length=80)
     description: str | None = Field(default=None, max_length=500)
+    category: str | None = Field(default=None, max_length=64)
+    image_url: str | None = Field(default=None, max_length=1024)
+    stock: int | None = Field(default=None, ge=0)
     available: bool = True
 
     @field_validator("store_id")
@@ -123,7 +156,7 @@ class ProductCreateRequest(BaseModel):
             raise ValueError("Nombre de producto contiene caracteres no permitidos")
         return normalized
 
-    @field_validator("sku", "description", mode="before")
+    @field_validator("sku", "description", "category", mode="before")
     @classmethod
     def sanitize_optional_product_fields(cls, value: str | None) -> str | None:
         if value is None:
@@ -135,6 +168,40 @@ class ProductCreateRequest(BaseModel):
             raise ValueError("Texto contiene caracteres no permitidos")
         if "<" in normalized or ">" in normalized:
             raise ValueError("Texto contiene caracteres no permitidos")
+        return normalized
+
+
+class ProductUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=150)
+    price_usd: float | None = Field(default=None, gt=0)
+    description: str | None = Field(default=None, max_length=500)
+    category: str | None = Field(default=None, max_length=64)
+    image_url: str | None = Field(default=None, max_length=1024)
+    stock: int | None = Field(default=None, ge=0)
+    available: bool | None = None
+
+    @field_validator("name", "description", "category", mode="before")
+    @classmethod
+    def sanitize_opt_product_fields(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(str(value).strip().split())
+        if not normalized:
+            return None
+        if CONTROL_CHARS_PATTERN.search(normalized) or "<" in normalized or ">" in normalized:
+            raise ValueError("Texto contiene caracteres no permitidos")
+        return normalized
+
+
+class OrderPaymentReportRequest(BaseModel):
+    payment_reference: str = Field(..., min_length=3, max_length=120)
+
+    @field_validator("payment_reference", mode="before")
+    @classmethod
+    def sanitize_ref(cls, value: str) -> str:
+        normalized = " ".join(str(value).strip().split())
+        if not normalized or CONTROL_CHARS_PATTERN.search(normalized) or "<" in normalized or ">" in normalized:
+            raise ValueError("Referencia de pago inválida")
         return normalized
 
 
@@ -213,6 +280,20 @@ async def get_market_stores(
     return await market_service.list_stores(active_only=True, limit=limit)
 
 
+@router.get("/my-store")
+async def get_my_store(
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_store_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo comercios pueden consultar su tienda")
+    try:
+        store = await market_service.get_my_store(owner_user_id=user["user_id"])
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {"store": store}
+
+
 @router.post("/stores")
 async def create_store(
     payload: StoreCreateRequest,
@@ -226,10 +307,44 @@ async def create_store(
             owner_user_id=user["user_id"],
             name=payload.name,
             description=payload.description,
+            category=payload.category or "general",
+            address=payload.address,
+            lat=payload.lat,
+            lon=payload.lng,
+            phone=payload.phone,
+            image_url=payload.image_url,
         )
     except Exception as exc:
         _map_market_exception(exc)
     return {"message": "Tienda creada", "store": store}
+
+
+@router.patch("/stores/{store_id}")
+async def update_store(
+    store_id: str,
+    payload: StoreUpdateRequest,
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_store_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo comercios pueden editar tiendas")
+    try:
+        store = await market_service.update_store(
+            store_id=store_id,
+            owner_user_id=user["user_id"],
+            name=payload.name,
+            description=payload.description,
+            category=payload.category,
+            address=payload.address,
+            lat=payload.lat,
+            lon=payload.lng,
+            phone=payload.phone,
+            image_url=payload.image_url,
+            is_open=payload.is_open,
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {"message": "Tienda actualizada", "store": store}
 
 
 @router.patch("/stores/{store_id}/pago-movil")
@@ -320,6 +435,26 @@ async def get_all_products(
     return products
 
 
+@router.get("/stores/{store_id}/catalog")
+async def get_store_owner_catalog(
+    store_id: str,
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    """Lista todo el catálogo de la tienda (incluyendo productos agotados/ocultos) para su dueño."""
+    if not _is_store_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo comercios pueden ver el catálogo completo")
+    try:
+        products = await market_service.list_store_products(
+            store_id=store_id,
+            only_available=False,
+            limit=200,
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return products
+
+
 @router.post("/products")
 async def create_product(
     payload: ProductCreateRequest,
@@ -336,15 +471,43 @@ async def create_product(
             price_usd=payload.price_usd,
             sku=payload.sku,
             description=payload.description,
+            category=payload.category,
+            image_url=payload.image_url,
+            stock=payload.stock,
             is_available=payload.available,
         )
     except Exception as exc:
         _map_market_exception(exc)
-    response_payload = {"message": "Producto creado", "product": product}
-    return response_payload
+    return {"message": "Producto creado", "product": product}
 
 
-@limiter.limit("10/minute")
+@router.patch("/products/{product_id}")
+async def update_product(
+    product_id: str,
+    payload: ProductUpdateRequest,
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_store_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo comercios pueden editar productos")
+    try:
+        product = await market_service.update_product(
+            product_id=product_id,
+            owner_user_id=user["user_id"],
+            name=payload.name,
+            price_usd=payload.price_usd,
+            description=payload.description,
+            category=payload.category,
+            image_url=payload.image_url,
+            stock=payload.stock,
+            is_available=payload.available,
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {"message": "Producto actualizado", "product": product}
+
+
+@limiter.limit("15/minute")
 @router.post("/orders")
 async def create_order(
     request: Request,
@@ -359,8 +522,12 @@ async def create_order(
             store_id=order.store_id,
             items=_to_order_items(order.items),
             delivery_address=order.delivery_address,
-            delivery_fee=0,
-            notes=None,
+            delivery_lat=order.delivery_lat,
+            delivery_lon=order.delivery_lng,
+            delivery_reference=order.delivery_reference,
+            payment_method=order.payment_method,
+            delivery_fee=1.50,
+            notes=order.notes,
         )
     except Exception as exc:
         _map_market_exception(exc)
@@ -369,6 +536,27 @@ async def create_order(
     payload["delivery_lng"] = order.delivery_lng
     payload["hold"] = result["hold"]
     return payload
+
+
+@router.post("/orders/{order_id}/report-payment")
+async def report_order_payment(
+    order_id: str,
+    payload: OrderPaymentReportRequest,
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    try:
+        result = await market_service.report_order_payment(
+            order_id=order_id,
+            client_user_id=user["user_id"],
+            payment_reference=payload.payment_reference,
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {
+        "message": "Referencia de pago reportada al comercio",
+        "order": result["order"],
+    }
 
 
 @router.get("/orders")
@@ -425,8 +613,52 @@ async def get_pending_deliveries(
         deliveries = await market_service.list_pending_delivery_orders(limit=50)
     except Exception as exc:
         _map_market_exception(exc)
-    response_payload = {"deliveries": deliveries}
-    return response_payload
+    return {"deliveries": deliveries}
+
+
+@router.get("/delivery/active")
+async def get_active_deliveries(
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_delivery_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo repartidores pueden ver entregas activas")
+    try:
+        deliveries = await market_service.list_active_deliveries_for_driver(
+            driver_user_id=user["user_id"]
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {"deliveries": deliveries}
+
+
+@router.get("/delivery/history")
+async def get_delivery_history(
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_delivery_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo repartidores pueden ver su historial")
+    try:
+        deliveries = await market_service.list_delivery_history_for_driver(
+            driver_user_id=user["user_id"]
+        )
+    except Exception as exc:
+        _map_market_exception(exc)
+    return {"deliveries": deliveries}
+
+
+@router.get("/delivery/stats")
+async def get_delivery_stats(
+    user: dict = Depends(get_current_user),
+    market_service: MarketService = Depends(get_market_service),
+):
+    if not _is_delivery_role(user.get("role")):
+        raise HTTPException(status_code=403, detail="Solo repartidores pueden ver estadísticas")
+    try:
+        return await market_service.get_delivery_driver_stats(driver_user_id=user["user_id"])
+    except Exception as exc:
+        _map_market_exception(exc)
 
 
 @router.post("/delivery/{order_id}/accept")
