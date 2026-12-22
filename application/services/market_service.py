@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application.services.wallet_service import WalletService
@@ -79,22 +79,100 @@ class MarketService:
         owner_user_id: str,
         name: str,
         description: str | None = None,
+        category: str = "general",
+        address: str | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+        phone: str | None = None,
+        image_url: str | None = None,
     ) -> dict[str, Any]:
         owner_uuid = self._parse_uuid(owner_user_id)
+        create_kwargs: dict[str, Any] = {
+            "owner_id": owner_uuid,
+            "name": name.strip(),
+            "description": description.strip() if description else None,
+            "is_active": True,
+        }
+        if category and category != "general":
+            create_kwargs["category"] = category.strip().lower()
+        if address:
+            create_kwargs["address"] = address.strip()
+        if lat is not None:
+            create_kwargs["lat"] = float(lat)
+        if lon is not None:
+            create_kwargs["lon"] = float(lon)
+        if phone:
+            create_kwargs["phone"] = phone.strip()
+        if image_url:
+            create_kwargs["image_url"] = image_url.strip()
+
         try:
-            store = await self.market_repository.create_store(
-                owner_id=owner_uuid,
-                name=name.strip(),
-                description=description.strip() if description else None,
-                is_active=True,
-            )
+            store = await self.market_repository.create_store(**create_kwargs)
             await self.session.commit()
         except Exception:
             await self.session.rollback()
             raise
-        # S-A1: invalidar caché de listados — nueva tienda visible al instante.
         await cache_invalidate_prefix(_STORES_CACHE_PREFIX)
-        # El dueño que acaba de crear su tienda sí ve sus datos de pago.
+        return self._serialize_store(store, include_payment_details=True)
+
+    async def get_my_store(self, *, owner_user_id: str) -> dict[str, Any] | None:
+        owner_uuid = self._parse_uuid(owner_user_id)
+        store = await self.market_repository.get_store_by_owner(
+            owner_id=owner_uuid,
+            active_only=False,
+        )
+        if not store:
+            return None
+        return self._serialize_store(store, include_payment_details=True)
+
+    async def update_store(
+        self,
+        *,
+        store_id: str,
+        owner_user_id: str,
+        name: str | None = None,
+        description: str | None = None,
+        category: str | None = None,
+        address: str | None = None,
+        lat: float | None = None,
+        lon: float | None = None,
+        phone: str | None = None,
+        image_url: str | None = None,
+        is_open: bool | None = None,
+    ) -> dict[str, Any]:
+        store_uuid = self._parse_uuid(store_id)
+        owner_uuid = self._parse_uuid(owner_user_id)
+        try:
+            store = await self.market_repository.get_store_by_id(
+                store_id=store_uuid, for_update=True
+            )
+            if not store:
+                raise StoreNotFoundError("Tienda no encontrada")
+            if store.owner_id != owner_uuid:
+                raise UnauthorizedActionError("Solo el dueño puede editar la tienda")
+            if name is not None and name.strip():
+                store.name = name.strip()
+            if description is not None:
+                store.description = description.strip() or None
+            if category is not None and category.strip():
+                store.category = category.strip().lower()
+            if address is not None:
+                store.address = address.strip() or None
+            if lat is not None:
+                store.lat = float(lat)
+            if lon is not None:
+                store.lon = float(lon)
+            if phone is not None:
+                store.phone = phone.strip() or None
+            if image_url is not None:
+                store.image_url = image_url.strip() or None
+            if is_open is not None:
+                store.is_open = bool(is_open)
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+        await cache_invalidate_prefix(_STORES_CACHE_PREFIX)
         return self._serialize_store(store, include_payment_details=True)
 
     async def list_stores(self, *, active_only: bool = True, limit: int = 100) -> list[dict[str, Any]]:
@@ -129,6 +207,9 @@ class MarketService:
         price_usd: float | Decimal,
         sku: str | None = None,
         description: str | None = None,
+        category: str | None = None,
+        image_url: str | None = None,
+        stock: int | None = None,
         is_available: bool = True,
     ) -> dict[str, Any]:
         owner_uuid = self._parse_uuid(owner_user_id)
@@ -145,21 +226,76 @@ class MarketService:
                 raise UnauthorizedActionError("Solo el dueño de la tienda puede crear productos")
 
             safe_sku = (sku or f"sku_{uuid.uuid4().hex[:10]}").strip()
-            product = await self.market_repository.create_product(
-                store_id=store.id,
-                sku=safe_sku,
-                name=name.strip(),
-                description=description.strip() if description else None,
-                price=price,
-                is_available=is_available,
-            )
+            prod_kwargs: dict[str, Any] = {
+                "store_id": store.id,
+                "sku": safe_sku,
+                "name": name.strip(),
+                "description": description.strip() if description else None,
+                "price": price,
+                "is_available": is_available,
+            }
+            if category is not None:
+                prod_kwargs["category"] = category.strip().lower() or None
+            if image_url is not None:
+                prod_kwargs["image_url"] = image_url.strip() or None
+            if stock is not None:
+                prod_kwargs["stock"] = int(stock)
+
+            product = await self.market_repository.create_product(**prod_kwargs)
             await self.session.commit()
         except Exception:
             await self.session.rollback()
             raise
-        # S-A1: invalidar caché de productos para que el catálogo refleje
-        # el alta inmediatamente, tanto en list_products como en
-        # list_store_products.
+        await cache_invalidate_prefix(_PRODUCTS_CACHE_PREFIX)
+        return self._serialize_product(product)
+
+    async def update_product(
+        self,
+        *,
+        product_id: str,
+        owner_user_id: str,
+        name: str | None = None,
+        price_usd: float | Decimal | None = None,
+        description: str | None = None,
+        category: str | None = None,
+        image_url: str | None = None,
+        stock: int | None = None,
+        is_available: bool | None = None,
+    ) -> dict[str, Any]:
+        product_uuid = self._parse_uuid(product_id)
+        owner_uuid = self._parse_uuid(owner_user_id)
+        try:
+            product = await self.market_repository.get_product_by_id(
+                product_id=product_uuid, for_update=True
+            )
+            if not product:
+                raise ProductNotFoundError("Producto no encontrado")
+            store = await self.market_repository.get_store_by_id(store_id=product.store_id)
+            if not store or store.owner_id != owner_uuid:
+                raise UnauthorizedActionError("Solo el dueño de la tienda puede editar este producto")
+
+            if name is not None and name.strip():
+                product.name = name.strip()
+            if price_usd is not None:
+                new_price = self._money(price_usd)
+                if new_price <= 0:
+                    raise InvalidOrderError("Precio inválido")
+                product.price = new_price
+            if description is not None:
+                product.description = description.strip() or None
+            if category is not None:
+                product.category = category.strip().lower() or None
+            if image_url is not None:
+                product.image_url = image_url.strip() or None
+            if stock is not None:
+                product.stock = int(stock)
+            if is_available is not None:
+                product.is_available = bool(is_available)
+
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
         await cache_invalidate_prefix(_PRODUCTS_CACHE_PREFIX)
         return self._serialize_product(product)
 
@@ -226,7 +362,11 @@ class MarketService:
         store_id: str,
         items: list[dict[str, Any]],
         delivery_address: str | None,
-        delivery_fee: float | Decimal = 0,
+        delivery_lat: float | None = None,
+        delivery_lon: float | None = None,
+        delivery_reference: str | None = None,
+        payment_method: str = "pago_movil",
+        delivery_fee: float | Decimal = Decimal("1.50"),
         notes: str | None = None,
     ) -> dict[str, Any]:
         if not items:
@@ -237,6 +377,9 @@ class MarketService:
         delivery_fee_value = self._money(delivery_fee)
         if delivery_fee_value < 0:
             raise InvalidOrderError("Costo de delivery inválido")
+        normalized_method = (payment_method or "pago_movil").strip().lower()
+        if normalized_method not in {"wallet", "pago_movil", "efectivo"}:
+            normalized_method = "pago_movil"
 
         product_ids: list[uuid.UUID] = []
         qty_by_product: dict[uuid.UUID, int] = {}
@@ -246,24 +389,25 @@ class MarketService:
             if quantity <= 0:
                 raise InvalidOrderError("Cantidad inválida en items")
             product_ids.append(product_id)
-            qty_by_product[product_id] = quantity
+            qty_by_product[product_id] = qty_by_product.get(product_id, 0) + quantity
+        unique_product_ids = list(qty_by_product.keys())
 
         try:
             store = await self.market_repository.get_store_by_id(store_id=store_uuid, for_update=True)
-            if not store or not store.is_active:
-                raise StoreNotFoundError("Tienda no disponible")
+            if not store or not store.is_active or not getattr(store, "is_open", True):
+                raise StoreNotFoundError("Tienda cerrada o no disponible")
 
             products = await self.market_repository.list_products_by_ids(
-                product_ids=product_ids,
+                product_ids=unique_product_ids,
                 only_available=True,
             )
             products_map = {product.id: product for product in products}
-            if len(products_map) != len(product_ids):
+            if len(products_map) != len(unique_product_ids):
                 raise ProductNotFoundError("Uno o más productos no están disponibles")
 
             subtotal = Decimal("0.00")
             normalized_items: list[tuple[Product, int]] = []
-            for product_id in product_ids:
+            for product_id in unique_product_ids:
                 product = products_map.get(product_id)
                 if not product:
                     raise ProductNotFoundError("Producto no encontrado")
@@ -275,16 +419,26 @@ class MarketService:
                 normalized_items.append((product, quantity))
 
             total_amount = self._money(subtotal + delivery_fee_value)
-            order = await self.market_repository.create_order(
-                client_id=client_uuid,
-                store_id=store.id,
-                subtotal=subtotal,
-                delivery_fee=delivery_fee_value,
-                total_amount=total_amount,
-                delivery_address=delivery_address.strip() if delivery_address else None,
-                notes=notes.strip() if notes else None,
-                status="creada",
-            )
+            order_kwargs: dict[str, Any] = {
+                "client_id": client_uuid,
+                "store_id": store.id,
+                "subtotal": subtotal,
+                "delivery_fee": delivery_fee_value,
+                "total_amount": total_amount,
+                "delivery_address": delivery_address.strip() if delivery_address else None,
+                "notes": notes.strip() if notes else None,
+                "status": "creada",
+            }
+            if delivery_lat is not None:
+                order_kwargs["delivery_lat"] = float(delivery_lat)
+            if delivery_lon is not None:
+                order_kwargs["delivery_lon"] = float(delivery_lon)
+            if delivery_reference:
+                order_kwargs["delivery_reference"] = delivery_reference.strip()
+            if normalized_method != "pago_movil":
+                order_kwargs["payment_method"] = normalized_method
+
+            order = await self.market_repository.create_order(**order_kwargs)
             order_items: list[OrderItem] = []
             for product, quantity in normalized_items:
                 created_item = await self.market_repository.create_order_item(
@@ -296,14 +450,17 @@ class MarketService:
                 )
                 order_items.append(created_item)
 
-            hold_result = await self.wallet_service.process_payment_hold(
-                user_id=client_user_id,
-                amount_usd=total_amount,
-                reason="market_order_hold",
-                reference_id=str(order.id),
-                origin_service="market",
-                auto_commit=False,
-            )
+            if normalized_method == "wallet":
+                hold_result = await self.wallet_service.process_payment_hold(
+                    user_id=client_user_id,
+                    amount_usd=total_amount,
+                    reason="market_order_hold",
+                    reference_id=str(order.id),
+                    origin_service="market",
+                    auto_commit=False,
+                )
+            else:
+                hold_result = {"hold": None}
             await self.session.commit()
         except Exception:
             await self.session.rollback()
@@ -319,7 +476,12 @@ class MarketService:
         )
 
         return {
-            "order": self._serialize_order(order, order_items=order_items, assignment=None),
+            "order": self._serialize_order(
+                order,
+                order_items=order_items,
+                assignment=None,
+                store=store,
+            ),
             "hold": hold_result["hold"],
         }
 
@@ -362,8 +524,133 @@ class MarketService:
             raise
 
         return {
-            "order": self._serialize_order(order, order_items=order.items, assignment=None),
+            "order": self._serialize_order(order, order_items=order.items, assignment=None, store=store),
             "transitions": ["aceptada"],
+        }
+
+    async def mark_order_preparing(
+        self,
+        *,
+        order_id: str,
+        actor_user_id: str,
+    ) -> dict[str, Any]:
+        order_uuid = self._parse_uuid(order_id)
+        actor_uuid = self._parse_uuid(actor_user_id)
+        try:
+            order = await self.market_repository.get_order_by_id(
+                order_id=order_uuid, for_update=True, include_items=True
+            )
+            if not order:
+                raise OrderNotFoundError("Pedido no encontrado")
+            store = await self.market_repository.get_store_by_id(store_id=order.store_id)
+            if not store or store.owner_id != actor_uuid:
+                raise UnauthorizedActionError("Solo el dueño de la tienda puede actualizar la orden")
+            if order.status not in {"aceptada", "pagado_comercio"}:
+                raise OrderStateError(
+                    f"No se puede pasar a preparación una orden en estado '{order.status}'"
+                )
+            order = await self.market_repository.update_order_status(
+                order=order, status="preparando"
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+        return {
+            "order": self._serialize_order(order, order_items=order.items, assignment=None, store=store),
+            "transitions": ["preparando"],
+        }
+
+    async def reject_order(
+        self,
+        *,
+        order_id: str,
+        actor_user_id: str,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        order_uuid = self._parse_uuid(order_id)
+        actor_uuid = self._parse_uuid(actor_user_id)
+        try:
+            order = await self.market_repository.get_order_by_id(
+                order_id=order_uuid, for_update=True, include_items=True
+            )
+            if not order:
+                raise OrderNotFoundError("Pedido no encontrado")
+            store = await self.market_repository.get_store_by_id(store_id=order.store_id)
+            is_owner = bool(store and store.owner_id == actor_uuid)
+            is_client = order.client_id == actor_uuid
+            if not is_owner and not is_client:
+                raise UnauthorizedActionError("No tienes permiso para cancelar este pedido")
+            if order.status not in {"creada", "aceptada"}:
+                raise OrderStateError(f"No se puede cancelar un pedido en estado '{order.status}'")
+            if reason:
+                order.notes = f"{order.notes or ''} | Cancelado: {reason.strip()}".strip(" |")
+            order = await self.market_repository.update_order_status(
+                order=order, status="cancelada"
+            )
+            try:
+                hold_info = await self.wallet_service.get_active_hold_by_reference(
+                    user_id=str(order.client_id),
+                    reference_id=order_id,
+                    for_update=True,
+                )
+                if hold_info:
+                    await self.wallet_service.release_hold(
+                        user_id=str(order.client_id),
+                        hold_id=hold_info["hold_id"],
+                        auto_commit=False,
+                    )
+            except Exception:
+                pass
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+        return {
+            "order": self._serialize_order(order, order_items=order.items, assignment=None, store=store),
+            "transitions": ["cancelada"],
+        }
+
+    async def report_order_payment(
+        self,
+        *,
+        order_id: str,
+        client_user_id: str,
+        payment_reference: str,
+    ) -> dict[str, Any]:
+        order_uuid = self._parse_uuid(order_id)
+        client_uuid = self._parse_uuid(client_user_id)
+        try:
+            order = await self.market_repository.get_order_by_id(
+                order_id=order_uuid, for_update=True, include_items=True
+            )
+            if not order:
+                raise OrderNotFoundError("Pedido no encontrado")
+            if order.client_id != client_uuid:
+                raise UnauthorizedActionError("Solo el cliente del pedido puede reportar el pago")
+            if order.status not in {"creada", "aceptada"}:
+                raise OrderStateError("El pago ya fue procesado para este pedido")
+            order.payment_reference = payment_reference.strip()
+            store = await self.market_repository.get_store_by_id(store_id=order.store_id)
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+        if store:
+            try:
+                from application.services.notificator_service import NotificatorService  # noqa: PLC0415
+                notificator = NotificatorService(session=self.session)
+                await notificator.notify(
+                    user_id=str(store.owner_id),
+                    notification_type="order_payment_reported",
+                    title="Pago Móvil reportado",
+                    body=f"El cliente reportó la referencia #{order.payment_reference} para el pedido #{order_id[:8]}.",
+                    data={"order_id": order_id, "payment_reference": order.payment_reference},
+                )
+            except Exception:
+                pass
+        return {
+            "order": self._serialize_order(order, order_items=order.items, assignment=None, store=store),
         }
 
     async def confirm_payment_by_merchant(
@@ -439,7 +726,7 @@ class MarketService:
         except Exception:
             pass
 
-        serialized = self._serialize_order(order, order_items=order.items, assignment=None)
+        serialized = self._serialize_order(order, order_items=order.items, assignment=None, store=store)
         return {
             "order": serialized,
             "transitions": ["pagado_comercio"],
@@ -502,7 +789,7 @@ class MarketService:
                 user_id=str(order.client_id),
                 notification_type="order_completed",
                 title="Pedido entregado ✓",
-                body="Tu pedido fue entregado exitosamente. ¡Gracias por usar Xomni!",
+                body="Tu pedido fue entregado exitosamente. ¡Gracias por usar Xuve!",
                 data={"order_id": order_id, "status": "entregada"},
             )
         except Exception:
@@ -757,6 +1044,43 @@ class MarketService:
             "driver_payout": driver_payout,
         }
 
+    async def _load_stores_and_drivers_maps(
+        self,
+        *,
+        orders: list[Order],
+        assignments_by_order: dict[uuid.UUID, DeliveryAssignment],
+    ) -> tuple[dict[uuid.UUID, Store], dict[uuid.UUID, IdentityUser]]:
+        stores_map: dict[uuid.UUID, Store] = {}
+        drivers_map: dict[uuid.UUID, IdentityUser] = {}
+        store_ids = list({order.store_id for order in orders if getattr(order, "store_id", None)})
+        driver_ids = list(
+            {
+                a.driver_id
+                for a in assignments_by_order.values()
+                if a is not None and getattr(a, "driver_id", None)
+            }
+        )
+        try:
+            if store_ids:
+                res_s = await self.session.execute(select(Store).where(Store.id.in_(store_ids)))
+                scalars_s = res_s.scalars()
+                if hasattr(scalars_s, "all"):
+                    rows_s = scalars_s.all()
+                    if isinstance(rows_s, list):
+                        stores_map = {s.id: s for s in rows_s if hasattr(s, "id")}
+            if driver_ids:
+                res_d = await self.session.execute(
+                    select(IdentityUser).where(IdentityUser.id.in_(driver_ids))
+                )
+                scalars_d = res_d.scalars()
+                if hasattr(scalars_d, "all"):
+                    rows_d = scalars_d.all()
+                    if isinstance(rows_d, list):
+                        drivers_map = {u.id: u for u in rows_d if hasattr(u, "id")}
+        except Exception:
+            pass
+        return stores_map, drivers_map
+
     async def list_orders_for_client(
         self,
         *,
@@ -769,10 +1093,22 @@ class MarketService:
             limit=limit,
         )
         assignments_by_order = await self._get_latest_assignments_by_order(orders=orders)
+        stores_map, drivers_map = await self._load_stores_and_drivers_maps(
+            orders=orders, assignments_by_order=assignments_by_order
+        )
         payload: list[dict[str, Any]] = []
         for order in orders:
             assignment = assignments_by_order.get(order.id)
-            payload.append(self._serialize_order(order, order_items=order.items, assignment=assignment))
+            driver_u = drivers_map.get(assignment.driver_id) if assignment else None
+            payload.append(
+                self._serialize_order(
+                    order,
+                    order_items=order.items,
+                    assignment=assignment,
+                    driver_user=driver_u,
+                    store=stores_map.get(order.store_id),
+                )
+            )
         return payload
 
     async def list_orders_for_store_owner(
@@ -792,11 +1128,121 @@ class MarketService:
             limit=limit,
         )
         assignments_by_order = await self._get_latest_assignments_by_order(orders=orders)
+        _, drivers_map = await self._load_stores_and_drivers_maps(
+            orders=orders, assignments_by_order=assignments_by_order
+        )
         payload: list[dict[str, Any]] = []
         for order in orders:
             assignment = assignments_by_order.get(order.id)
-            payload.append(self._serialize_order(order, order_items=order.items, assignment=assignment))
+            driver_u = drivers_map.get(assignment.driver_id) if assignment else None
+            payload.append(
+                self._serialize_order(
+                    order,
+                    order_items=order.items,
+                    assignment=assignment,
+                    driver_user=driver_u,
+                    store=store,
+                )
+            )
         return payload
+
+    async def list_active_deliveries_for_driver(
+        self, *, driver_user_id: str
+    ) -> list[dict[str, Any]]:
+        driver_uuid = self._parse_uuid(driver_user_id)
+        from sqlalchemy.orm import selectinload as _sil
+
+        stmt = (
+            select(Order, DeliveryAssignment)
+            .join(DeliveryAssignment, DeliveryAssignment.order_id == Order.id)
+            .where(
+                DeliveryAssignment.driver_id == driver_uuid,
+                DeliveryAssignment.status.in_(("aceptado", "recogida")),
+                Order.status.in_(("aceptada", "pagado_comercio", "preparando", "recogida")),
+            )
+            .options(_sil(Order.items))
+            .order_by(Order.created_at.desc())
+        )
+        rows = (await self.session.execute(stmt)).all()
+        orders = [r[0] for r in rows]
+        assignments = {r[0].id: r[1] for r in rows}
+        stores_map, _ = await self._load_stores_and_drivers_maps(
+            orders=orders, assignments_by_order=assignments
+        )
+        return [
+            self._serialize_order(
+                order,
+                order_items=order.items,
+                assignment=assignments.get(order.id),
+                store=stores_map.get(order.store_id),
+            )
+            for order in orders
+        ]
+
+    async def list_delivery_history_for_driver(
+        self, *, driver_user_id: str, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        driver_uuid = self._parse_uuid(driver_user_id)
+        from sqlalchemy.orm import selectinload as _sil
+
+        stmt = (
+            select(Order, DeliveryAssignment)
+            .join(DeliveryAssignment, DeliveryAssignment.order_id == Order.id)
+            .where(
+                DeliveryAssignment.driver_id == driver_uuid,
+                DeliveryAssignment.status.in_(("entregada", "cancelada")),
+            )
+            .options(_sil(Order.items))
+            .order_by(Order.created_at.desc())
+            .limit(limit)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        orders = [r[0] for r in rows]
+        assignments = {r[0].id: r[1] for r in rows}
+        stores_map, _ = await self._load_stores_and_drivers_maps(
+            orders=orders, assignments_by_order=assignments
+        )
+        return [
+            self._serialize_order(
+                order,
+                order_items=order.items,
+                assignment=assignments.get(order.id),
+                store=stores_map.get(order.store_id),
+            )
+            for order in orders
+        ]
+
+    async def get_delivery_driver_stats(self, *, driver_user_id: str) -> dict[str, Any]:
+        driver_uuid = self._parse_uuid(driver_user_id)
+        today_start = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        stmt_today = (
+            select(
+                func.count(DeliveryAssignment.id),
+                func.coalesce(func.sum(Order.delivery_fee), 0),
+            )
+            .join(Order, Order.id == DeliveryAssignment.order_id)
+            .where(
+                DeliveryAssignment.driver_id == driver_uuid,
+                DeliveryAssignment.status == "entregada",
+                DeliveryAssignment.updated_at >= today_start,
+            )
+        )
+        row_today = (await self.session.execute(stmt_today)).one()
+        today_deliveries = int(row_today[0] or 0)
+        today_earnings = float(row_today[1] or 0.0)
+
+        stmt_total = select(func.count(DeliveryAssignment.id)).where(
+            DeliveryAssignment.driver_id == driver_uuid,
+            DeliveryAssignment.status == "entregada",
+        )
+        total_deliveries = int((await self.session.execute(stmt_total)).scalar_one() or 0)
+        return {
+            "today_deliveries": today_deliveries,
+            "today_earnings_usd": round(today_earnings, 2),
+            "total_deliveries": total_deliveries,
+        }
 
     async def list_pending_delivery_orders(self, *, limit: int = 50) -> list[dict[str, Any]]:
         orders = await self.market_repository.list_pending_delivery_orders(limit=limit)
@@ -832,7 +1278,18 @@ class MarketService:
         if not order:
             raise OrderNotFoundError("Pedido no encontrado")
         assignment = await self.market_repository.get_delivery_assignment(order_id=order.id)
-        return self._serialize_order(order, order_items=order.items, assignment=assignment)
+        stores_map, drivers_map = await self._load_stores_and_drivers_maps(
+            orders=[order],
+            assignments_by_order={order.id: assignment} if assignment else {},
+        )
+        driver_u = drivers_map.get(assignment.driver_id) if assignment else None
+        return self._serialize_order(
+            order,
+            order_items=order.items,
+            assignment=assignment,
+            driver_user=driver_u,
+            store=stores_map.get(order.store_id),
+        )
 
     async def _get_latest_assignments_by_order(
         self,
@@ -915,7 +1372,14 @@ class MarketService:
             "owner_id": str(store.owner_id),
             "name": store.name,
             "description": store.description,
+            "category": getattr(store, "category", "general") or "general",
+            "address": getattr(store, "address", None),
+            "lat": getattr(store, "lat", None),
+            "lon": getattr(store, "lon", None),
+            "phone": getattr(store, "phone", None),
+            "image_url": getattr(store, "image_url", None),
             "is_active": store.is_active,
+            "is_open": getattr(store, "is_open", True),
             "rating_avg": float(store.rating_avg) if store.rating_avg is not None else None,
             "total_ratings": store.total_ratings or 0,
             "created_at": store.created_at.isoformat() if store.created_at else None,
@@ -937,6 +1401,9 @@ class MarketService:
             "sku": product.sku,
             "name": product.name,
             "description": product.description,
+            "category": getattr(product, "category", None),
+            "image_url": getattr(product, "image_url", None),
+            "stock": getattr(product, "stock", None),
             "price_usd": float(product.price),
             "is_available": product.is_available,
             "created_at": product.created_at.isoformat() if product.created_at else None,
@@ -986,6 +1453,7 @@ class MarketService:
             "order_id": str(order.id),
             "client_id": str(order.client_id),
             "store_id": str(order.store_id),
+            "store_name": getattr(store, "name", None) if store is not None else None,
             "driver_id": str(assignment.driver_id) if assignment else None,
             "assignment_status": assignment.status if assignment else None,
             "items": items_payload,
@@ -994,6 +1462,11 @@ class MarketService:
             "total_usd": float(order.total_amount),
             "status": order.status,
             "delivery_address": order.delivery_address,
+            "delivery_lat": getattr(order, "delivery_lat", None),
+            "delivery_lon": getattr(order, "delivery_lon", None),
+            "delivery_reference": getattr(order, "delivery_reference", None),
+            "payment_method": getattr(order, "payment_method", "pago_movil") or "pago_movil",
+            "payment_reference": getattr(order, "payment_reference", None),
             "notes": order.notes,
             "created_at": order.created_at.isoformat() if order.created_at else None,
             "updated_at": order.updated_at.isoformat() if order.updated_at else None,

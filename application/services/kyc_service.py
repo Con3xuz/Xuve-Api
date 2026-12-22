@@ -148,10 +148,29 @@ class KYCService:
         # "a conductor MUST provide personal_data + driver_license +
         # vehicle_light" lives here. Reject early so we never persist an
         # unreviewable / partial KYC request.
-        self._enforce_required_schemas(normalized_role, payload)
+        # Bicicleta / monopatín en rol repartidor no requieren placa ni licencia vial
+        is_micromobility_courier = (
+            normalized_role == "repartidor"
+            and isinstance(sub_role, str)
+            and sub_role.strip().lower() in {"bicicleta", "monopatin_electrico", "monopatín_electrico"}
+        )
+        if is_micromobility_courier:
+            if not isinstance(payload.get("personal_data"), dict) or not payload.get("personal_data"):
+                raise KYCServiceError(
+                    "Faltan secciones obligatorias para el rol 'repartidor': personal_data"
+                )
+        else:
+            self._enforce_required_schemas(normalized_role, payload)
 
         extracted_documents = self._extract_documents(payload)
-        self._enforce_minimum_documents(normalized_role, extracted_documents)
+        if is_micromobility_courier:
+            real_docs = [doc for doc in extracted_documents if doc[1] != "pending"]
+            if len(real_docs) < 1:
+                raise InvalidKYCDocumentError(
+                    "El rol 'repartidor' en bicicleta/monopatín requiere al menos 1 documento válido."
+                )
+        else:
+            self._enforce_minimum_documents(normalized_role, extracted_documents)
 
         notes = self._build_notes(
             requested_role=normalized_role,

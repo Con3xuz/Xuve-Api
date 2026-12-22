@@ -27,6 +27,7 @@ class OrderRating(Base):
         CheckConstraint("score >= 1 AND score <= 5", name="ck_order_ratings_score_range"),
         UniqueConstraint("order_id", "rater_id", name="uq_order_ratings_order_rater"),
         Index("ix_order_ratings_order_id", "order_id"),
+        Index("ix_order_ratings_rater_id", "rater_id"),
         Index("ix_order_ratings_rated_id", "rated_id"),
         Index("ix_order_ratings_created_at", "created_at"),
     )

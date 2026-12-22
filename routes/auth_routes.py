@@ -7,23 +7,29 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application.services.auth_service import (
+    AccountBannedError,
     AccountPendingVerificationError,
     AuthService,
     AuthenticationError,
     DuplicateEmailError,
+    DuplicatePhoneError,
     InvalidCredentialsError,
     InvalidRefreshTokenError,
     MFANotConfiguredError,
+    RoleSwitchError,
     UnverifiedAccountError,
     UserNotFoundError,
 )
 from infrastructure.database import get_async_session
 from infrastructure.repositories.user_repository import UserRepository
 from models.user_models import (
+    DriverProfileUpdate,
     ForgotPasswordRequest,
     GoogleSessionRequest,
     MFAVerifyRequest,
+    PagoMovilProfileUpdate,
     ResetPasswordRequest,
+    RoleSwitchRequest,
     UserCreate,
     UserLogin,
     UserProfileUpdate,
@@ -56,11 +62,12 @@ def get_auth_service(
 
 
 def _set_auth_cookies(response: Response, *, access_token: str, refresh_token: str) -> None:
+    is_secure = os.environ.get("ENVIRONMENT", "development") != "development"
     response.set_cookie(
         key=ACCESS_COOKIE_NAME,
         value=access_token,
         httponly=True,
-        secure=True,
+        secure=is_secure,
         samesite="lax",
         max_age=ACCESS_COOKIE_MAX_AGE,
         path="/",
@@ -70,8 +77,8 @@ def _set_auth_cookies(response: Response, *, access_token: str, refresh_token: s
         key=REFRESH_COOKIE_NAME,
         value=refresh_token,
         httponly=True,
-        secure=True,
-        samesite="strict",
+        secure=is_secure,
+        samesite="strict" if is_secure else "lax",
         max_age=REFRESH_COOKIE_MAX_AGE,
         path="/",
         domain=COOKIE_DOMAIN,
@@ -84,7 +91,7 @@ def _clear_auth_cookies(response: Response) -> None:
     response.delete_cookie("session_token", path="/")
 
 
-@limiter.limit("3/hour")
+@limiter.limit("20/hour")
 @router.post("/register")
 async def register(
     request: Request,
@@ -92,17 +99,25 @@ async def register(
     auth_service: AuthService = Depends(get_auth_service),
 ):
     started_at = time.perf_counter()
+    register_kwargs: dict = {
+        "email": user_data.email,
+        "password": user_data.password,
+        "name": user_data.name,
+        "phone": user_data.phone,
+        "user_agent": request.headers.get("User-Agent"),
+        "ip_address": request.client.host if request.client else None,
+    }
+    if user_data.role and user_data.role != "cliente":
+        register_kwargs["role"] = user_data.role
+    if user_data.sub_role:
+        register_kwargs["sub_role"] = user_data.sub_role
+
     try:
-        await auth_service.register_user(
-            email=user_data.email,
-            password=user_data.password,
-            name=user_data.name,
-            phone=user_data.phone,
-            user_agent=request.headers.get("User-Agent"),
-            ip_address=request.client.host if request.client else None,
-        )
+        await auth_service.register_user(**register_kwargs)
     except DuplicateEmailError:
         pass
+    except DuplicatePhoneError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     elapsed = time.perf_counter() - started_at
     if elapsed < REGISTER_MIN_RESPONSE_SECONDS:
         await anyio.sleep(REGISTER_MIN_RESPONSE_SECONDS - elapsed)
@@ -112,7 +127,7 @@ async def register(
     )
 
 
-@limiter.limit("5/minute")
+@limiter.limit("15/minute")
 @router.post("/login")
 async def login(
     request: Request,
@@ -127,6 +142,8 @@ async def login(
             user_agent=request.headers.get("User-Agent"),
             ip_address=request.client.host if request.client else None,
         )
+    except AccountBannedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except AccountPendingVerificationError as exc:
         raise HTTPException(
             status_code=403,
@@ -140,11 +157,11 @@ async def login(
         access_token=access_token,
         refresh_token=refresh_token,
     )
-    return {"user": user, "token": access_token}
+    return {"user": user, "token": access_token, "refresh_token": refresh_token}
 
 
 # REMINDER: DO NOT HARDCODE THE URL, OR ADD ANY FALLBACKS OR REDIRECT URLS, THIS BREAKS THE AUTH
-@limiter.limit("5/minute")
+@limiter.limit("15/minute")
 @router.post("/google/session")
 async def google_session(
     request: Request,
@@ -160,7 +177,7 @@ async def google_session(
             user_agent=request.headers.get("User-Agent"),
             ip_address=request.client.host if request.client else None,
         )
-    except UnverifiedAccountError as exc:
+    except (UnverifiedAccountError, AccountBannedError) as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except AuthenticationError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
@@ -170,17 +187,27 @@ async def google_session(
         access_token=access_token,
         refresh_token=refresh_token,
     )
-    return {"user": user, "token": access_token}
+    return {"user": user, "token": access_token, "refresh_token": refresh_token}
 
 
-@limiter.limit("10/minute", key_func=get_refresh_rate_limit_key)
+@limiter.limit("20/minute", key_func=get_refresh_rate_limit_key)
 @router.post("/refresh")
 async def refresh(
     request: Request,
     response: Response,
     auth_service: AuthService = Depends(get_auth_service),
 ):
-    refresh_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    refresh_token = (
+        request.cookies.get(REFRESH_COOKIE_NAME)
+        or (request.headers.get("X-Refresh-Token") or "").strip()
+    )
+    if not refresh_token:
+        try:
+            raw_body = await request.json()
+            if isinstance(raw_body, dict):
+                refresh_token = str(raw_body.get("refresh_token") or "").strip()
+        except Exception:
+            refresh_token = ""
     if not refresh_token:
         raise HTTPException(status_code=401, detail="Refresh token requerido")
 
@@ -202,7 +229,11 @@ async def refresh(
         access_token=access_token,
         refresh_token=rotated_refresh_token,
     )
-    return {"user": user, "token": access_token}
+    return {
+        "user": user,
+        "token": access_token,
+        "refresh_token": rotated_refresh_token,
+    }
 
 
 @router.get("/me")
@@ -223,10 +254,72 @@ async def logout(
     if not access_token:
         access_token = request.cookies.get(ACCESS_COOKIE_NAME)
 
-    refresh_token = request.cookies.get(REFRESH_COOKIE_NAME)
+    refresh_token = (
+        request.cookies.get(REFRESH_COOKIE_NAME)
+        or (request.headers.get("X-Refresh-Token") or "").strip()
+        or None
+    )
     await auth_service.logout(access_token=access_token, refresh_token=refresh_token)
     _clear_auth_cookies(response)
     return {"message": "Logged out"}
+
+
+@router.post("/switch-role")
+async def switch_role(
+    request: Request,
+    body: RoleSwitchRequest,
+    response: Response,
+    user: dict = Depends(get_current_user),
+    auth_service: AuthService = Depends(get_auth_service),
+):
+    """Activa o cambia el rol operativo actual del usuario (cliente, conductor, repartidor, comercio)."""
+    try:
+        updated_user, access_token, refresh_token = await auth_service.switch_active_role(
+            user_id=user["user_id"],
+            target_role=body.role,
+            sub_role=body.sub_role,
+            user_agent=request.headers.get("User-Agent"),
+            ip_address=request.client.host if request.client else None,
+        )
+    except RoleSwitchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado") from exc
+
+    _set_auth_cookies(
+        response,
+        access_token=access_token,
+        refresh_token=refresh_token,
+    )
+    return {
+        "message": f"Rol activo cambiado a {updated_user['role']}",
+        "user": updated_user,
+        "token": access_token,
+        "refresh_token": refresh_token,
+    }
+
+
+@router.patch("/driver-profile")
+async def patch_driver_profile(
+    body: DriverProfileUpdate,
+    user: dict = Depends(get_current_user),
+    auth_service: AuthService = Depends(get_auth_service),
+):
+    """Actualiza los datos del vehículo del conductor o repartidor."""
+    try:
+        updated_user = await auth_service.update_driver_profile(
+            user_id=user["user_id"],
+            vehicle_type=body.vehicle_type,
+            plate_number=body.plate_number,
+            vehicle_brand=body.vehicle_brand,
+            vehicle_model=body.vehicle_model,
+            vehicle_year=body.vehicle_year,
+            vehicle_color=body.vehicle_color,
+            license_category=body.license_category,
+        )
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado") from exc
+    return {"message": "Perfil de vehículo actualizado", "user": updated_user}
 
 
 @limiter.limit("5/minute")
@@ -347,27 +440,18 @@ async def mfa_verify(
 
 @router.patch("/profile/pago-movil")
 async def update_pago_movil_profile(
-    request: Request,
+    body: PagoMovilProfileUpdate,
     user: dict = Depends(get_current_user),
     session: AsyncSession = Depends(get_async_session),
 ):
     """
-    El usuario (repartidor) configura sus datos de Pago Móvil para recibir
-    el fee de delivery directamente del cliente al entregar.
-    Campos: cedula, pago_movil_bank, phone (ya en perfil).
+    Configura los datos de Pago Móvil del usuario para cobros P2P.
+    Campos: cedula, pago_movil_bank, phone.
     """
-    from pydantic import BaseModel  # noqa: PLC0415
     import uuid  # noqa: PLC0415
     from sqlalchemy import select  # noqa: PLC0415
+    from sqlalchemy.exc import IntegrityError  # noqa: PLC0415
     from infrastructure.models.identity import User  # noqa: PLC0415
-
-    class PagoMovilProfileBody(BaseModel):
-        cedula: str | None = None
-        pago_movil_bank: str | None = None
-        phone: str | None = None
-
-    body_data = await request.json()
-    body = PagoMovilProfileBody(**body_data)
 
     try:
         user_uuid = uuid.UUID(user["user_id"])
@@ -377,15 +461,29 @@ async def update_pago_movil_profile(
         db_user = result.scalar_one_or_none()
         if not db_user:
             raise HTTPException(status_code=404, detail="Usuario no encontrado")
+        if body.phone is not None:
+            new_phone = body.phone.strip() or None
+            if new_phone and new_phone != db_user.phone:
+                dup = await session.execute(select(User.id).where(User.phone == new_phone))
+                if dup.scalar_one_or_none() is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Este número de teléfono ya está registrado en otra cuenta",
+                    )
+            db_user.phone = new_phone
         if body.cedula is not None:
             db_user.cedula = body.cedula.strip() or None
         if body.pago_movil_bank is not None:
             db_user.pago_movil_bank = body.pago_movil_bank.strip() or None
-        if body.phone is not None:
-            db_user.phone = body.phone.strip() or None
         await session.commit()
     except HTTPException:
         raise
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Este número de teléfono ya está registrado en otra cuenta",
+        ) from exc
     except Exception as exc:
         await session.rollback()
         raise HTTPException(status_code=500, detail="Error al actualizar datos de Pago Móvil") from exc
@@ -393,9 +491,9 @@ async def update_pago_movil_profile(
     return {
         "message": "Datos de Pago Móvil actualizados",
         "pago_movil": {
-            "phone":          db_user.phone,
-            "bank":           db_user.pago_movil_bank,
-            "cedula":         db_user.cedula,
+            "phone": db_user.phone,
+            "bank": db_user.pago_movil_bank,
+            "cedula": db_user.cedula,
         },
     }
 
@@ -409,11 +507,10 @@ async def update_profile(
     """Update user profile (name, phone, picture)"""
     update_data = body.model_dump(exclude_none=True)
 
-    # Strip picture from update_data — avatar must be uploaded via POST /api/upload/image
-    # and is not stored as a raw user-supplied URL.
-    update_data.pop("picture", None)
+    picture = update_data.pop("picture", None)
+    safe_avatar = picture if isinstance(picture, str) and picture.startswith("/api/uploads/") else None
 
-    if not update_data:
+    if not update_data and not safe_avatar:
         return user
 
     try:
@@ -421,7 +518,10 @@ async def update_profile(
             user_id=user["user_id"],
             name=update_data.get("name"),
             phone=update_data.get("phone"),
+            avatar_url=safe_avatar,
         )
+    except DuplicatePhoneError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except UserNotFoundError as exc:
         raise HTTPException(status_code=404, detail="User not found") from exc
 

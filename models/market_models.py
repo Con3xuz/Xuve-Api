@@ -70,11 +70,15 @@ class CartItem(BaseModel):
 
 
 class OrderCreate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     store_id: str = Field(..., min_length=1, max_length=64)
     items: List[CartItem] = Field(..., min_length=1, max_length=100)
-    delivery_lat: float
-    delivery_lng: float
-    delivery_address: str = Field(..., min_length=5, max_length=255)
+    delivery_lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    delivery_lng: Optional[float] = Field(default=None, ge=-180, le=180)
+    delivery_address: str = Field(..., min_length=4, max_length=255)
+    delivery_reference: Optional[str] = Field(default=None, max_length=255)
+    payment_method: str = Field(default="pago_movil", max_length=32)
+    notes: Optional[str] = Field(default=None, max_length=500)
 
     @field_validator("delivery_address")
     @classmethod
@@ -86,6 +90,14 @@ class OrderCreate(BaseModel):
             empty_message="Dirección de entrega inválida",
             invalid_chars_message="Dirección contiene caracteres no permitidos",
         )
+
+    @field_validator("payment_method", mode="before")
+    @classmethod
+    def validate_payment_method(cls, value: str | None) -> str:
+        method = (str(value or "pago_movil")).strip().lower()
+        if method not in {"wallet", "pago_movil", "efectivo"}:
+            return "pago_movil"
+        return method
 
 
 class Order(BaseModel):

@@ -37,5 +37,5 @@ jobs:
         env:
           ENVIRONMENT: test
           JWT_SECRET: ci-test-jwt-secret-must-be-at-least-32-chars
-          OMNI_ENCRYPTION_KEY: ""
+          OMNI_ENCRYPTION_KEY: ci-test-encryption-key-for-tests-only
         run: pytest tests/unit tests/security -q
