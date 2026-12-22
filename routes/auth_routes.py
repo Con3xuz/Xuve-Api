@@ -28,11 +28,13 @@ from models.user_models import (
     GoogleSessionRequest,
     MFAVerifyRequest,
     PagoMovilProfileUpdate,
+    ResendVerificationRequest,
     ResetPasswordRequest,
     RoleSwitchRequest,
     UserCreate,
     UserLogin,
     UserProfileUpdate,
+    VerifyEmailRequest,
 )
 from utils.auth import get_current_user
 from utils.rate_limiter import get_refresh_rate_limit_key, get_user_and_ip_rate_limit_key, limiter
@@ -147,7 +149,7 @@ async def login(
     except AccountPendingVerificationError as exc:
         raise HTTPException(
             status_code=403,
-            detail="Cuenta pendiente de verificación. Revisa tu correo o solicita un nuevo enlace en POST /api/auth/resend-verification.",
+            detail="Cuenta pendiente de verificación. Revisa tu correo e ingresa el código de verificación.",
         ) from exc
     except InvalidCredentialsError as exc:
         raise HTTPException(status_code=401, detail="Email o contraseña incorrectos") from exc
@@ -348,42 +350,33 @@ async def reset_password(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@limiter.limit("10/minute")
+@router.post("/verify-email")
+async def verify_email(
+    request: Request,
+    body: VerifyEmailRequest,
+    auth_service: AuthService = Depends(get_auth_service),
+):
+    """Confirma el correo del usuario usando el código de 6 dígitos enviado al registrarse."""
+    try:
+        return await auth_service.verify_email_code(
+            email=body.email,
+            code=body.code,
+        )
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @limiter.limit("5/minute")
-@limiter.limit("3/hour")
 @router.post("/resend-verification")
 async def resend_verification(
     request: Request,
+    body: ResendVerificationRequest,
     auth_service: AuthService = Depends(get_auth_service),
 ):
-    """Activate account directly (dev mode).
-    TODO: replace body with email-token flow before production.
-    Accepts: {"email": "user@example.com"}
-    """
-    import os as _os
-    if _os.environ.get("ENVIRONMENT", "development") != "development":
-        raise HTTPException(
-            status_code=501,
-            detail="Verificación por email no implementada en producción. Contacta al soporte.",
-        )
-    body = await request.json()
-    email = str(body.get("email", "")).strip().lower()
-    if not email:
-        raise HTTPException(status_code=400, detail="email es requerido")
-    try:
-        from infrastructure.repositories.user_repository import UserRepository
-        from infrastructure.database import AsyncSessionLocal
-        async with AsyncSessionLocal() as session:
-            repo = UserRepository(session)
-            user_obj = await repo.get_user_by_email(email)
-            if user_obj and not user_obj.is_active:
-                user_obj.is_active = True
-                await session.commit()
-    except Exception:
-        pass
-    return JSONResponse(
-        status_code=202,
-        content={"message": "Si existe una cuenta pendiente con ese email, ha sido activada (modo dev)."},
-    )
+    """Reenvía el código de verificación de 6 dígitos al correo registrado."""
+    result = await auth_service.resend_verification_email(email=body.email)
+    return JSONResponse(status_code=202, content=result)
 
 
 @router.post("/mfa/setup")

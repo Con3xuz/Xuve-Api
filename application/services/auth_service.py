@@ -55,9 +55,10 @@ GOOGLE_CLIENT_ID = (
     or os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
     or os.environ.get("EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID")
 )
-SELF_SERVICE_OPERATIONAL_ROLES = frozenset({"cliente", "conductor", "repartidor", "comercio"})
+SELF_SERVICE_OPERATIONAL_ROLES = frozenset({"cliente", "conductor"})
 PARTNER_OPERATIONAL_ROLES = frozenset({"conductor", "repartidor", "comercio"})
 WELCOME_TRIAL_DAYS = 7
+EMAIL_VERIFICATION_WINDOW_SECONDS = 1800  # 30 minutes per window (valid across current + previous = 30-60 min)
 
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_TTL_MINUTES = int(os.environ.get("JWT_ACCESS_TOKEN_TTL_MINUTES", "15"))
@@ -252,6 +253,161 @@ class AuthService:
                 await self.session.flush()
 
     @staticmethod
+    def _is_email_verification_required() -> bool:
+        return os.environ.get("REQUIRE_EMAIL_VERIFICATION", "true").strip().lower() != "false"
+
+    @staticmethod
+    def _generate_email_verification_code(
+        *,
+        user_id: str,
+        password_hash: str,
+        window_offset: int = 0,
+    ) -> str:
+        bucket = (int(_time.time()) // EMAIL_VERIFICATION_WINDOW_SECONDS) + window_offset
+        msg = f"email_verify:{user_id}:{AuthService._password_hash_fingerprint(password_hash)}:{bucket}".encode("utf-8")
+        digest = _hmac.new(JWT_SECRET.encode("utf-8"), msg, hashlib.sha256).digest()
+        code_int = int.from_bytes(digest[:4], "big") % 1_000_000
+        return str(code_int).zfill(6)
+
+    @staticmethod
+    def _send_verification_email_sync(*, recipient: str, name: str, code: str) -> bool:
+        smtp_host = os.environ.get("SMTP_HOST", "").strip()
+        if not smtp_host:
+            return False
+
+        import smtplib
+        from email.message import EmailMessage
+
+        smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+        smtp_user = os.environ.get("SMTP_USER", "").strip()
+        smtp_password = os.environ.get("SMTP_PASSWORD", "")
+        smtp_from = os.environ.get("SMTP_FROM", smtp_user or "no-reply@xuve.net").strip()
+        smtp_from_name = os.environ.get("SMTP_FROM_NAME", "Xuve").strip()
+
+        greeting = f"Hola {name}," if name else "Hola,"
+        msg = EmailMessage()
+        msg["Subject"] = f"Tu código de verificación de Xuve: {code}"
+        msg["From"] = f"{smtp_from_name} <{smtp_from}>"
+        msg["To"] = recipient
+        msg.set_content(
+            f"{greeting}\n\n"
+            f"Gracias por registrarte en Xuve. Ingresa el siguiente código en la app para confirmar tu correo:\n\n"
+            f"    {code}\n\n"
+            "Este código es válido por 30 minutos.\n"
+            "Si no creaste esta cuenta, puedes ignorar este mensaje."
+        )
+
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            server.ehlo()
+            if smtp_port in (587, 25):
+                server.starttls()
+                server.ehlo()
+            if smtp_user and smtp_password:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        return True
+
+    async def _dispatch_verification_email(self, *, user: User) -> bool:
+        code = self._generate_email_verification_code(
+            user_id=str(user.id),
+            password_hash=user.password_hash,
+        )
+        sent = False
+        try:
+            import asyncio
+
+            sent = await asyncio.to_thread(
+                self._send_verification_email_sync,
+                recipient=user.email,
+                name=user.full_name or "",
+                code=code,
+            )
+            logger.info(
+                "auth.email_verification.dispatched",
+                extra={
+                    "extra_fields": {
+                        "event": "auth.email_verification.dispatched",
+                        "user_id": str(user.id),
+                        "email_dispatched": sent,
+                    }
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "auth.email_verification.send_failed",
+                extra={
+                    "extra_fields": {
+                        "event": "auth.email_verification.send_failed",
+                        "user_id": str(user.id),
+                        "error": str(exc),
+                    }
+                },
+            )
+        if not sent and os.environ.get("ENVIRONMENT", "development") == "development":
+            logger.info(
+                "auth.email_verification.dev_code",
+                extra={
+                    "extra_fields": {
+                        "event": "auth.email_verification.dev_code",
+                        "email": user.email,
+                        "code": code,
+                    }
+                },
+            )
+        return sent
+
+    async def verify_email_code(self, *, email: str, code: str) -> dict[str, Any]:
+        normalized_email = email.strip().lower()
+        provided = code.strip()
+        user = await self.user_repository.get_user_by_email(normalized_email)
+        if not user or self._is_user_banned(user):
+            raise AuthenticationError("Código de verificación inválido o expirado")
+        if user.is_active:
+            return {
+                "verified": True,
+                "message": "Tu correo ya estaba verificado. Puedes iniciar sesión.",
+            }
+
+        valid = False
+        for offset in (0, -1):
+            expected = self._generate_email_verification_code(
+                user_id=str(user.id),
+                password_hash=user.password_hash,
+                window_offset=offset,
+            )
+            if _hmac.compare_digest(expected, provided):
+                valid = True
+                break
+
+        if not valid:
+            raise AuthenticationError("Código de verificación inválido o expirado")
+
+        try:
+            user.is_active = True
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+
+        logger.info(
+            "auth.email_verification.completed",
+            extra={"extra_fields": {"event": "auth.email_verification.completed", "user_id": str(user.id)}},
+        )
+        return {
+            "verified": True,
+            "message": "Correo verificado correctamente. Ya puedes iniciar sesión.",
+        }
+
+    async def resend_verification_email(self, *, email: str) -> dict[str, Any]:
+        normalized_email = email.strip().lower()
+        user = await self.user_repository.get_user_by_email(normalized_email)
+        if user and not user.is_active and not self._is_user_banned(user):
+            await self._dispatch_verification_email(user=user)
+        return {
+            "message": "Si existe una cuenta pendiente con ese correo, te enviamos un nuevo código de verificación."
+        }
+
+    @staticmethod
     def _is_user_banned(user: User) -> bool:
         return bool(getattr(user, "is_banned", False)) or int(getattr(user, "strikes", 0) or 0) >= 3
 
@@ -286,9 +442,7 @@ class AuthService:
 
         try:
             password_hash = self.hash_password(password)
-            auto_activate = (
-                os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() != "true"
-            )
+            auto_activate = not self._is_email_verification_required()
             user = await self.user_repository.create_user(
                 email=normalized_email,
                 password_hash=password_hash,
@@ -326,11 +480,14 @@ class AuthService:
         refreshed = await self.user_repository.get_user_by_id(user.id)
         if not refreshed:
             raise UserNotFoundError("User not found after registration")
+        if not refreshed.is_active:
+            await self._dispatch_verification_email(user=refreshed)
         return {
             "user_id": str(refreshed.id),
             "email": refreshed.email,
             "role": target_role,
             "registered": True,
+            "verification_required": not refreshed.is_active,
         }
 
     async def login_user(
@@ -350,9 +507,7 @@ class AuthService:
                 or "Tu cuenta ha sido suspendida por incumplimiento de normas."
             )
         if not user.is_active:
-            if os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() == "true":
-                # Surface a distinct error so clients can prompt the user to verify their email,
-                # without leaking any information not already known from the registration response.
+            if self._is_email_verification_required():
                 raise AccountPendingVerificationError("Account pending email verification")
             user.is_active = True
 
@@ -426,7 +581,7 @@ class AuthService:
                     or "Tu cuenta ha sido suspendida por incumplimiento de normas."
                 )
             if user and not user.is_active:
-                if os.environ.get("REQUIRE_EMAIL_VERIFICATION", "").strip().lower() == "true":
+                if self._is_email_verification_required():
                     raise UnverifiedAccountError(
                         "Esta cuenta fue registrada localmente y aún no ha sido verificada. "
                         "Por favor verifica tu cuenta local antes de iniciar sesión con Google."
