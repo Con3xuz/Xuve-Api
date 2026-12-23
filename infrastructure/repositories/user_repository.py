@@ -113,27 +113,38 @@ class UserRepository:
         vehicle_year: int | None = None,
         vehicle_color: str | None = None,
         license_category: str | None = None,
+        vehicle_photo_url: str | None = None,
+        submit_for_verification: bool = False,
     ) -> DriverProfile:
         stmt = select(DriverProfile).where(DriverProfile.user_id == user_id)
         res = await self.session.execute(stmt)
         profile = res.scalar_one_or_none()
+        normalized_plate = plate_number.strip().upper() if isinstance(plate_number, str) and plate_number.strip() else None
+        normalized_photo = vehicle_photo_url.strip() if isinstance(vehicle_photo_url, str) and vehicle_photo_url.strip() else None
+
         if not profile:
             profile = DriverProfile(
                 user_id=user_id,
                 vehicle_type=vehicle_type or "mototaxi",
-                plate_number=plate_number,
+                plate_number=normalized_plate,
                 vehicle_brand=vehicle_brand,
                 vehicle_model=vehicle_model,
                 vehicle_year=vehicle_year,
                 vehicle_color=vehicle_color,
                 license_category=license_category,
+                vehicle_photo_url=normalized_photo,
+                verification_status="pending" if (submit_for_verification or (normalized_plate and normalized_photo)) else "unsubmitted",
+                is_verified=False,
             )
             self.session.add(profile)
         else:
+            plate_or_photo_changed = False
             if vehicle_type is not None:
                 profile.vehicle_type = vehicle_type
-            if plate_number is not None:
-                profile.plate_number = plate_number
+            if normalized_plate is not None:
+                if normalized_plate != profile.plate_number:
+                    plate_or_photo_changed = True
+                profile.plate_number = normalized_plate
             if vehicle_brand is not None:
                 profile.vehicle_brand = vehicle_brand
             if vehicle_model is not None:
@@ -144,6 +155,17 @@ class UserRepository:
                 profile.vehicle_color = vehicle_color
             if license_category is not None:
                 profile.license_category = license_category
+            if normalized_photo is not None:
+                if normalized_photo != profile.vehicle_photo_url:
+                    plate_or_photo_changed = True
+                profile.vehicle_photo_url = normalized_photo
+
+            if (submit_for_verification or plate_or_photo_changed) and profile.plate_number and profile.vehicle_photo_url:
+                profile.verification_status = "pending"
+                profile.is_verified = False
+                profile.verification_rejection_reason = None
+                profile.verified_at = None
+                profile.verified_by = None
         await self.session.flush()
         await self.session.refresh(profile)
         return profile

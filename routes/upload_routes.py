@@ -539,8 +539,9 @@ async def get_uploaded_file(
     current_uuid = uuid.UUID(user["user_id"])
     owner_uuid = record.user_id
 
-    # 3. Verificar autorización
-    if current_uuid != owner_uuid:
+    # 3. Verificar autorización (el propietario, administradores, o participantes del servicio/pedido)
+    is_admin_viewer = user.get("role") in {"admin", "admin_ops", "admin_kyc"}
+    if current_uuid != owner_uuid and not is_admin_viewer:
         if record.service_id is None and record.order_id is None:
             raise HTTPException(status_code=403, detail="Acceso denegado")
         authorized_users = await _resolve_context_authorized_users(

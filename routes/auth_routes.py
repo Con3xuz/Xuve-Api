@@ -307,7 +307,7 @@ async def patch_driver_profile(
     user: dict = Depends(get_current_user),
     auth_service: AuthService = Depends(get_auth_service),
 ):
-    """Actualiza los datos del vehículo del conductor o repartidor."""
+    """Actualiza los datos del vehículo del conductor o repartidor y envía a verificación."""
     try:
         updated_user = await auth_service.update_driver_profile(
             user_id=user["user_id"],
@@ -318,6 +318,7 @@ async def patch_driver_profile(
             vehicle_year=body.vehicle_year,
             vehicle_color=body.vehicle_color,
             license_category=body.license_category,
+            vehicle_photo_url=body.vehicle_photo_url,
         )
     except UserNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Usuario no encontrado") from exc

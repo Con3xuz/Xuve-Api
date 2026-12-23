@@ -118,6 +118,7 @@ class User(Base):
         back_populates="user",
         uselist=False,
         cascade="all, delete-orphan",
+        foreign_keys="DriverProfile.user_id",
     )
 
 
@@ -313,6 +314,11 @@ class DriverProfile(Base):
             "vehicle_year IS NULL OR (vehicle_year >= 1980 AND vehicle_year <= 2100)",
             name="ck_driver_profiles_vehicle_year",
         ),
+        CheckConstraint(
+            "verification_status IN ('unsubmitted', 'pending', 'approved', 'rejected')",
+            name="ck_driver_profiles_verification_status",
+        ),
+        Index("ix_driver_profiles_verification_status", "verification_status"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -332,6 +338,17 @@ class DriverProfile(Base):
     vehicle_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
     vehicle_color: Mapped[str | None] = mapped_column(String(40), nullable=True)
     license_category: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    vehicle_photo_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    verification_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, server_default=text("'unsubmitted'")
+    )
+    verification_rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     is_verified: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false")
     )
@@ -345,4 +362,7 @@ class DriverProfile(Base):
         onupdate=func.now(),
     )
 
-    user: Mapped["User"] = relationship(back_populates="driver_profile")
+    user: Mapped["User"] = relationship(
+        back_populates="driver_profile",
+        foreign_keys=[user_id],
+    )
