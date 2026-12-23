@@ -17,6 +17,8 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -30,6 +32,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from infrastructure.database import AsyncSessionLocal
+from routes.admin_routes import router as admin_router
 from routes.auth_routes import router as auth_router
 from routes.chat_routes import router as chat_router
 from routes.comercial_orders_routes import router as comercial_orders_router
@@ -64,7 +67,7 @@ class SecurityHeadersMiddleware:
         style_src = b"style-src 'self' 'unsafe-inline'; " if dev_mode else b"style-src 'self'; "
         csp = (
             b"default-src 'self'; "
-            b"img-src 'self' data: https:; "
+            b"img-src 'self' data: blob: https:; "
             + style_src +
             b"object-src 'none'; "
             b"base-uri 'self'; "
@@ -190,6 +193,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
 app.add_middleware(RequestContextMiddleware)
 
+app.include_router(admin_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(geo_router, prefix="/api")
 app.include_router(wallet_router, prefix="/api")
@@ -206,6 +210,18 @@ app.include_router(notifications_router, prefix="/api")  # GET /api/notification
 app.include_router(trust_router, prefix="/api")    # POST /api/trust/...  (ratings, disputes, strikes)
 app.include_router(webhook_router, prefix="/api")  # POST /api/webhook/payment/pago-movil
 app.include_router(ws_router)                      # WS   /ws/chat/{id}  /ws/notifications
+
+_admin_panel_dir = Path(__file__).resolve().parent / "admin_panel"
+if _admin_panel_dir.is_dir():
+    @app.get("/admin", include_in_schema=False)
+    async def admin_panel_index():
+        return FileResponse(str(_admin_panel_dir / "index.html"))
+
+    app.mount(
+        "/admin",
+        StaticFiles(directory=str(_admin_panel_dir), html=True),
+        name="admin_panel",
+    )
 
 
 async def _database_readiness_check() -> dict[str, str]:

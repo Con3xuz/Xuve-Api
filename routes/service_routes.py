@@ -661,6 +661,26 @@ async def update_provider_availability(
         bool(availability.get("is_available", True)) if isinstance(availability, dict) else True
     )
 
+    if role == "conductor" and is_available:
+        vehicle = user.get("vehicle") or {}
+        if not vehicle.get("is_verified"):
+            v_status = vehicle.get("verification_status") or "unsubmitted"
+            if v_status == "pending":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Tu vehículo está pendiente de verificación por un administrador. Podrás ponerte en línea al ser aprobado.",
+                )
+            if v_status == "rejected":
+                reason = vehicle.get("verification_rejection_reason") or "Revisa la placa y la foto enviada."
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Tu vehículo fue rechazado: {reason}",
+                )
+            raise HTTPException(
+                status_code=403,
+                detail="Debes registrar la placa y una foto de tu vehículo para verificación antes de ponerte en línea.",
+            )
+
     try:
         availability_row = await mobility_service.set_provider_availability(
             driver_user_id=user["user_id"],

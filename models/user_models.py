@@ -226,6 +226,7 @@ class DriverProfileUpdate(BaseModel):
     vehicle_year: Optional[int] = Field(default=None, ge=1980, le=2100)
     vehicle_color: Optional[str] = Field(default=None, max_length=40)
     license_category: Optional[str] = Field(default=None, max_length=24)
+    vehicle_photo_url: Optional[str] = Field(default=None, max_length=1024)
 
 
 class PagoMovilProfileUpdate(BaseModel):

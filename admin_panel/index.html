@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xuve Admin — Panel de Administración</title>
+  <link rel="stylesheet" href="/admin/styles.css" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <div id="login-view" class="login-screen">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-mark">X</div>
+        <div>
+          <h1>Xuve Admin</h1>
+          <p class="muted">Panel de control y verificación</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="stack-md">
+        <label class="field">
+          <span>Correo electrónico</span>
+          <input type="email" id="login-email" required placeholder="admin@xuve.net" autocomplete="username" />
+        </label>
+        <label class="field">
+          <span>Contraseña</span>
+          <input type="password" id="login-password" required placeholder="••••••••" autocomplete="current-password" />
+        </label>
+        <div id="login-error" class="alert-error hidden"></div>
+        <button type="submit" id="login-btn" class="btn btn-primary btn-full">Iniciar sesión</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- APP SHELL -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark sm">X</div>
+        <div>
+          <div class="brand-title">Xuve Admin</div>
+          <div class="brand-sub" id="admin-user-label">Administrador</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="nav-list">
+        <button class="nav-item active" data-section="overview">
+          <span>Resumen</span>
+        </button>
+        <button class="nav-item" data-section="vehicles">
+          <span>Vehículos</span>
+          <span class="nav-badge hidden" id="badge-pending-vehicles">0</span>
+        </button>
+        <button class="nav-item" data-section="users">
+          <span>Usuarios</span>
+        </button>
+        <button class="nav-item" data-section="services">
+          <span>Viajes y Servicios</span>
+        </button>
+        <button class="nav-item" data-section="disputes">
+          <span>Disputas</span>
+          <span class="nav-badge hidden" id="badge-open-disputes">0</span>
+        </button>
+        <button class="nav-item" data-section="wallet">
+          <span>Finanzas</span>
+          <span class="nav-badge hidden" id="badge-pending-wallet">0</span>
+        </button>
+        <button class="nav-item" data-section="stores">
+          <span>Comercios</span>
+        </button>
+        <button class="nav-item" data-section="kyc">
+          <span>KYC</span>
+        </button>
+        <button class="nav-item" data-section="audit">
+          <span>Auditoría</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button id="btn-setup-mfa" class="btn btn-ghost btn-sm btn-full">Configurar 2FA (MFA)</button>
+        <button id="btn-logout" class="btn btn-danger-outline btn-sm btn-full">Cerrar sesión</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div>
+          <h2 id="page-title">Resumen General</h2>
+          <p id="page-subtitle" class="muted">Estado en tiempo real de la plataforma Xuve</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="mfa-box" title="Código OTP de 6 dígitos para acciones financieras o críticas">
+            <label for="mfa-otp-input">2FA OTP:</label>
+            <input id="mfa-otp-input" type="text" inputmode="numeric" maxlength="6" placeholder="000000" />
+          </div>
+          <button id="btn-refresh" class="btn btn-secondary btn-sm">Actualizar</button>
+        </div>
+      </header>
+
+      <section id="content-root" class="content-root"></section>
+    </main>
+  </div>
+
+  <!-- MODAL (Reject / Lightbox / MFA) -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card" id="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Detalle</h3>
+        <button id="modal-close" class="btn-icon" aria-label="Cerrar">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/admin/app.js" defer></script>
+</body>
+</html>

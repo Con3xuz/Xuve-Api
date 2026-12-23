@@ -985,6 +985,7 @@ class AuthService:
         vehicle_year: int | None = None,
         vehicle_color: str | None = None,
         license_category: str | None = None,
+        vehicle_photo_url: str | None = None,
     ) -> dict[str, Any]:
         user_uuid = self._parse_uuid(user_id)
         user = await self.user_repository.get_user_by_id(user_uuid)
@@ -1001,6 +1002,8 @@ class AuthService:
                 vehicle_year=vehicle_year,
                 vehicle_color=vehicle_color,
                 license_category=license_category,
+                vehicle_photo_url=vehicle_photo_url,
+                submit_for_verification=bool(plate_number and vehicle_photo_url),
             )
             if vehicle_type:
                 user.sub_role = vehicle_type
@@ -1157,6 +1160,14 @@ class AuthService:
                 "vehicle_year": driver_prof.vehicle_year,
                 "vehicle_color": driver_prof.vehicle_color,
                 "license_category": driver_prof.license_category,
+                "vehicle_photo_url": getattr(driver_prof, "vehicle_photo_url", None),
+                "verification_status": getattr(driver_prof, "verification_status", "unsubmitted"),
+                "verification_rejection_reason": getattr(driver_prof, "verification_rejection_reason", None),
+                "verified_at": (
+                    driver_prof.verified_at.isoformat()
+                    if getattr(driver_prof, "verified_at", None)
+                    else None
+                ),
                 "is_verified": bool(driver_prof.is_verified),
             }
 
