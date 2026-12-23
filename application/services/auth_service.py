@@ -270,8 +270,135 @@ class AuthService:
         return str(code_int).zfill(6)
 
     @staticmethod
-    def _send_verification_email_sync(*, recipient: str, name: str, code: str) -> bool:
-        smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
+    def _send_email_via_webhook(*, recipient: str, subject: str, text_body: str, sender_name: str) -> bool:
+        webhook_url = os.environ.get("EMAIL_WEBHOOK_URL", "").strip()
+        if not webhook_url:
+            return False
+
+        import httpx
+
+        webhook_secret = os.environ.get("EMAIL_WEBHOOK_SECRET", "").strip()
+        response = httpx.post(
+            webhook_url,
+            json={
+                "secret": webhook_secret,
+                "to": recipient,
+                "subject": subject,
+                "body": text_body,
+                "name": sender_name,
+            },
+            timeout=15.0,
+            follow_redirects=True,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Email webhook error {response.status_code}: {response.text[:200]}")
+        try:
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                raise RuntimeError(f"Email webhook rejected: {payload.get('error', 'unknown')}")
+        except ValueError:
+            pass
+        return True
+
+    @staticmethod
+    def _send_email_via_brevo(*, recipient: str, subject: str, text_body: str, sender_email: str, sender_name: str) -> bool:
+        api_key = os.environ.get("BREVO_API_KEY", "").strip()
+        if not api_key:
+            return False
+
+        import httpx
+
+        response = httpx.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={
+                "api-key": api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json={
+                "sender": {"name": sender_name, "email": sender_email},
+                "to": [{"email": recipient}],
+                "subject": subject,
+                "textContent": text_body,
+            },
+            timeout=10.0,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Brevo API error {response.status_code}: {response.text[:200]}")
+        return True
+
+    @staticmethod
+    def _send_email_via_resend(*, recipient: str, subject: str, text_body: str, sender_email: str, sender_name: str) -> bool:
+        api_key = os.environ.get("RESEND_API_KEY", "").strip()
+        if not api_key:
+            return False
+
+        import httpx
+
+        response = httpx.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": f"{sender_name} <{sender_email}>",
+                "to": [recipient],
+                "subject": subject,
+                "text": text_body,
+            },
+            timeout=10.0,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Resend API error {response.status_code}: {response.text[:200]}")
+        return True
+
+    @staticmethod
+    def _send_email_sync(*, recipient: str, subject: str, text_body: str) -> bool:
+        smtp_user = os.environ.get("SMTP_USER", "").strip()
+        sender_email = (
+            os.environ.get("EMAIL_FROM", "").strip()
+            or os.environ.get("SMTP_FROM", "").strip()
+            or smtp_user
+            or "no-reply@xuve.net"
+        )
+        sender_name = (
+            os.environ.get("EMAIL_FROM_NAME", "").strip()
+            or os.environ.get("SMTP_FROM_NAME", "").strip()
+            or "Xuve"
+        )
+
+        # 0. Generic HTTPS Email Webhook (e.g. Google Apps Script — port 443, never blocked by Render)
+        if os.environ.get("EMAIL_WEBHOOK_URL", "").strip():
+            return AuthService._send_email_via_webhook(
+                recipient=recipient,
+                subject=subject,
+                text_body=text_body,
+                sender_name=sender_name,
+            )
+
+        # 1. Brevo HTTP API (port 443 — works on Render Free Tier where SMTP is blocked)
+        if os.environ.get("BREVO_API_KEY", "").strip():
+            return AuthService._send_email_via_brevo(
+                recipient=recipient,
+                subject=subject,
+                text_body=text_body,
+                sender_email=sender_email,
+                sender_name=sender_name,
+            )
+
+        # 2. Resend HTTP API (port 443 — works on Render Free Tier where SMTP is blocked)
+        if os.environ.get("RESEND_API_KEY", "").strip():
+            return AuthService._send_email_via_resend(
+                recipient=recipient,
+                subject=subject,
+                text_body=text_body,
+                sender_email=sender_email,
+                sender_name=sender_name,
+            )
+
+        # 3. SMTP fallback (requires outbound port 587/465 access)
+        smtp_host = os.environ.get("SMTP_HOST", "").strip()
         if not smtp_host:
             return False
 
@@ -279,31 +406,21 @@ class AuthService:
         from email.message import EmailMessage
 
         smtp_port = int(os.environ.get("SMTP_PORT", "587"))
-        smtp_user = os.environ.get("SMTP_USER", "litxandercabrera@gmail.com").strip()
-        smtp_password = os.environ.get("SMTP_PASSWORD", "zypt yvky bxai efzd")
-        smtp_from = os.environ.get("SMTP_FROM", smtp_user or "no-reply@xuve.net").strip()
-        smtp_from_name = os.environ.get("SMTP_FROM_NAME", "Xuve").strip()
+        smtp_password = os.environ.get("SMTP_PASSWORD", "")
 
-        greeting = f"Hola {name}," if name else "Hola,"
         msg = EmailMessage()
-        msg["Subject"] = f"Tu código de verificación de Xuve: {code}"
-        msg["From"] = f"{smtp_from_name} <{smtp_from}>"
+        msg["Subject"] = subject
+        msg["From"] = f"{sender_name} <{sender_email}>"
         msg["To"] = recipient
-        msg.set_content(
-            f"{greeting}\n\n"
-            f"Gracias por registrarte en Xuve. Ingresa el siguiente código en la app para confirmar tu correo:\n\n"
-            f"    {code}\n\n"
-            "Este código es válido por 30 minutos.\n"
-            "Si no creaste esta cuenta, puedes ignorar este mensaje."
-        )
+        msg.set_content(text_body)
 
         if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=8) as server:
                 if smtp_user and smtp_password:
                     server.login(smtp_user, smtp_password)
                 server.send_message(msg)
         else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=8) as server:
                 server.ehlo()
                 if smtp_port in (587, 25):
                     server.starttls()
@@ -313,54 +430,82 @@ class AuthService:
                 server.send_message(msg)
         return True
 
-    async def _dispatch_verification_email(self, *, user: User) -> bool:
+    @staticmethod
+    def _send_verification_email_sync(*, recipient: str, name: str, code: str) -> bool:
+        greeting = f"Hola {name}," if name else "Hola,"
+        return AuthService._send_email_sync(
+            recipient=recipient,
+            subject=f"Tu código de verificación de Xuve: {code}",
+            text_body=(
+                f"{greeting}\n\n"
+                f"Gracias por registrarte en Xuve. Ingresa el siguiente código en la app para confirmar tu correo:\n\n"
+                f"    {code}\n\n"
+                "Este código es válido por 30 minutos.\n"
+                "Si no creaste esta cuenta, puedes ignorar este mensaje."
+            ),
+        )
+
+    def _schedule_verification_email(self, *, user_id: str, email: str, full_name: str, password_hash: str) -> None:
+        """Fire-and-forget email dispatch so /register and /resend-verification never stall on mail I/O."""
+        import asyncio
+
         code = self._generate_email_verification_code(
+            user_id=user_id,
+            password_hash=password_hash,
+        )
+
+        async def _runner() -> None:
+            sent = False
+            try:
+                sent = await asyncio.to_thread(
+                    self._send_verification_email_sync,
+                    recipient=email,
+                    name=full_name,
+                    code=code,
+                )
+                logger.info(
+                    "auth.email_verification.dispatched",
+                    extra={
+                        "extra_fields": {
+                            "event": "auth.email_verification.dispatched",
+                            "user_id": user_id,
+                            "email_dispatched": sent,
+                        }
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "auth.email_verification.send_failed",
+                    extra={
+                        "extra_fields": {
+                            "event": "auth.email_verification.send_failed",
+                            "user_id": user_id,
+                            "error": str(exc),
+                        }
+                    },
+                )
+            if not sent and os.environ.get("ENVIRONMENT", "development") == "development":
+                logger.info(
+                    "auth.email_verification.dev_code",
+                    extra={
+                        "extra_fields": {
+                            "event": "auth.email_verification.dev_code",
+                            "email": email,
+                            "code": code,
+                        }
+                    },
+                )
+
+        asyncio.create_task(_runner())
+
+    async def _dispatch_verification_email(self, *, user: User) -> bool:
+        self._schedule_verification_email(
             user_id=str(user.id),
+            email=user.email,
+            full_name=user.full_name or "",
             password_hash=user.password_hash,
         )
-        sent = False
-        try:
-            import asyncio
-
-            sent = await asyncio.to_thread(
-                self._send_verification_email_sync,
-                recipient=user.email,
-                name=user.full_name or "",
-                code=code,
-            )
-            logger.info(
-                "auth.email_verification.dispatched",
-                extra={
-                    "extra_fields": {
-                        "event": "auth.email_verification.dispatched",
-                        "user_id": str(user.id),
-                        "email_dispatched": sent,
-                    }
-                },
-            )
-        except Exception as exc:
-            logger.warning(
-                "auth.email_verification.send_failed",
-                extra={
-                    "extra_fields": {
-                        "event": "auth.email_verification.send_failed",
-                        "user_id": str(user.id),
-                        "error": str(exc),
-                    }
-                },
-            )
-        if not sent and os.environ.get("ENVIRONMENT", "development") == "development":
-            logger.info(
-                "auth.email_verification.dev_code",
-                extra={
-                    "extra_fields": {
-                        "event": "auth.email_verification.dev_code",
-                        "email": user.email,
-                        "code": code,
-                    }
-                },
-            )
-        return sent
+        return True
 
     async def verify_email_code(self, *, email: str, code: str) -> dict[str, Any]:
         normalized_email = email.strip().lower()
@@ -1227,45 +1372,16 @@ class AuthService:
 
     @staticmethod
     def _send_password_reset_email_sync(*, recipient: str, reset_link: str) -> bool:
-        smtp_host = os.environ.get("SMTP_HOST", "").strip()
-        if not smtp_host:
-            return False
-
-        import smtplib
-        from email.message import EmailMessage
-
-        smtp_port = int(os.environ.get("SMTP_PORT", "587"))
-        smtp_user = os.environ.get("SMTP_USER", "").strip()
-        smtp_password = os.environ.get("SMTP_PASSWORD", "")
-        smtp_from = os.environ.get("SMTP_FROM", smtp_user or "no-reply@xuve.net").strip()
-        smtp_from_name = os.environ.get("SMTP_FROM_NAME", "Xuve").strip()
-
-        msg = EmailMessage()
-        msg["Subject"] = "Restablece tu contraseña en Xuve"
-        msg["From"] = f"{smtp_from_name} <{smtp_from}>"
-        msg["To"] = recipient
-        msg.set_content(
-            "Recibimos una solicitud para restablecer tu contraseña en Xuve.\n\n"
-            f"Abre el siguiente enlace (válido por {PASSWORD_RESET_TTL_MINUTES} minutos):\n"
-            f"{reset_link}\n\n"
-            "Si no solicitaste este cambio, puedes ignorar este correo."
+        return AuthService._send_email_sync(
+            recipient=recipient,
+            subject="Restablece tu contraseña en Xuve",
+            text_body=(
+                "Recibimos una solicitud para restablecer tu contraseña en Xuve.\n\n"
+                f"Abre el siguiente enlace (válido por {PASSWORD_RESET_TTL_MINUTES} minutos):\n"
+                f"{reset_link}\n\n"
+                "Si no solicitaste este cambio, puedes ignorar este correo."
+            ),
         )
-
-        if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10) as server:
-                if smtp_user and smtp_password:
-                    server.login(smtp_user, smtp_password)
-                server.send_message(msg)
-        else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-                server.ehlo()
-                if smtp_port in (587, 25):
-                    server.starttls()
-                    server.ehlo()
-                if smtp_user and smtp_password:
-                    server.login(smtp_user, smtp_password)
-                server.send_message(msg)
-        return True
 
     async def request_password_reset(self, *, email: str) -> dict[str, str]:
         """Generate a single-use signed reset token and dispatch email if SMTP is configured.
