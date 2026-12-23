@@ -99,3 +99,39 @@ def test_verify_email_request_validates_6_digits():
 
     with pytest.raises(ValidationError):
         VerifyEmailRequest(email="user@example.com", code="abcdef")
+
+
+def test_send_email_via_webhook_posts_expected_payload(monkeypatch):
+    import httpx
+
+    captured: dict = {}
+
+    class DummyResponse:
+        status_code = 200
+        text = '{"ok": true}'
+
+        def json(self):
+            return {"ok": True}
+
+    def fake_post(url, json=None, timeout=None, follow_redirects=False):
+        captured["url"] = url
+        captured["json"] = json
+        captured["follow_redirects"] = follow_redirects
+        return DummyResponse()
+
+    monkeypatch.setenv("EMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/demo/exec")
+    monkeypatch.setenv("EMAIL_WEBHOOK_SECRET", "top-secret-token")
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    sent = AuthService._send_email_sync(
+        recipient="user@example.com",
+        subject="Código Xuve",
+        text_body="Tu código es 123456",
+    )
+
+    assert sent is True
+    assert captured["url"] == "https://script.google.com/macros/s/demo/exec"
+    assert captured["follow_redirects"] is True
+    assert captured["json"]["secret"] == "top-secret-token"
+    assert captured["json"]["to"] == "user@example.com"
+    assert captured["json"]["subject"] == "Código Xuve"
