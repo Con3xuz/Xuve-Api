@@ -602,7 +602,7 @@
                       </td>
                       <td>
                         <div><strong>C:</strong> ${esc(s.client?.name || "—")}</div>
-                        <div class="muted"><strong>D:</strong> ${esc(s.driver?.name || "Sin asignar")}</div>
+                        <div class="muted"><strong>D:</strong> ${esc(s.assigned_driver?.name || "Sin asignar")}</div>
                       </td>
                       <td>
                         <div>${esc(s.pickup_address)}</div>

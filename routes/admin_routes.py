@@ -552,7 +552,7 @@ async def admin_list_services(
                 "service_id": str(s.id),
                 "status": s.status,
                 "client": user_map.get(s.client_id, {"name": str(s.client_id)}),
-                "driver": user_map.get(s.assigned_driver_id) if s.assigned_driver_id else None,
+                "assigned_driver": user_map.get(s.assigned_driver_id) if s.assigned_driver_id else None,
                 "pickup_address": s.pickup_address or f"{s.origin_lat:.4f}, {s.origin_lon:.4f}",
                 "dropoff_address": s.dropoff_address or f"{s.dest_lat:.4f}, {s.dest_lon:.4f}",
                 "pickup_reference": s.pickup_reference,
