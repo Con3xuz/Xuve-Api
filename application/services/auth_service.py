@@ -690,9 +690,11 @@ class AuthService:
         self,
         *,
         session_id: str,
+        role: str | None = None,
+        sub_role: str | None = None,
         user_agent: str | None = None,
         ip_address: str | None = None,
-    ) -> tuple[dict[str, Any], str, str]:
+    ) -> tuple[dict[str, Any], str, str, bool]:
         allowed_client_ids = [
             cid.strip()
             for cid in (GOOGLE_CLIENT_ID or "").split(",")
@@ -724,6 +726,15 @@ class AuthService:
             raise AuthenticationError("Invalid session token")
         picture_url = str(id_info.get("picture", "")).strip() or None
 
+        requested_role = (role or "").strip().lower()
+        target_role = requested_role if requested_role in {"cliente", "conductor"} else DEFAULT_ROLE_NAME
+        normalized_sub_role = (
+            (sub_role or "").strip().lower() or "carro_particular"
+            if target_role == "conductor"
+            else None
+        )
+
+        is_new_user = False
         try:
             user = await self.user_repository.get_user_by_email(email)
             if user and self._is_user_banned(user):
@@ -741,16 +752,24 @@ class AuthService:
             if user and picture_url and not getattr(user, "avatar_url", None):
                 user.avatar_url = picture_url
             if not user:
+                is_new_user = True
                 user = await self.user_repository.create_user(
                     email=email,
                     password_hash=self.hash_password(uuid.uuid4().hex),
                     full_name=id_info.get("name", ""),
                     phone=None,
                     is_active=True,
-                    active_role=DEFAULT_ROLE_NAME,
+                    active_role=target_role,
+                    sub_role=normalized_sub_role,
                     avatar_url=picture_url,
                 )
                 await self._ensure_role_assigned(user.id, DEFAULT_ROLE_NAME, "Rol base para clientes")
+                if target_role == "conductor":
+                    await self._ensure_role_assigned(user.id, "conductor", "Rol para conductores")
+                    await self.user_repository.upsert_driver_profile(
+                        user_id=user.id,
+                        vehicle_type=normalized_sub_role or "carro_particular",
+                    )
 
             await self._ensure_principal_wallet(user.id)
 
@@ -777,7 +796,7 @@ class AuthService:
         refreshed = await self.user_repository.get_user_by_id(user.id)
         if not refreshed:
             raise UserNotFoundError("User not found")
-        return await self._serialize_user(refreshed), access_token, refresh_token
+        return await self._serialize_user(refreshed), access_token, refresh_token, is_new_user
 
     async def refresh_session(
         self,

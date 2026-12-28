@@ -201,6 +201,8 @@ class MFAVerifyRequest(BaseModel):
 class GoogleSessionRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     session_id: str = Field(..., min_length=1, max_length=4096)
+    role: Optional[str] = Field(default=None, max_length=32)
+    sub_role: Optional[str] = Field(default=None, max_length=64)
 
 
 class RoleSwitchRequest(BaseModel):

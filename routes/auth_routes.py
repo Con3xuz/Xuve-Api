@@ -174,8 +174,10 @@ async def google_session(
     session_id = body.session_id
 
     try:
-        user, access_token, refresh_token = await auth_service.google_session_login(
+        user, access_token, refresh_token, is_new_user = await auth_service.google_session_login(
             session_id=session_id,
+            role=body.role,
+            sub_role=body.sub_role,
             user_agent=request.headers.get("User-Agent"),
             ip_address=request.client.host if request.client else None,
         )
@@ -189,7 +191,12 @@ async def google_session(
         access_token=access_token,
         refresh_token=refresh_token,
     )
-    return {"user": user, "token": access_token, "refresh_token": refresh_token}
+    return {
+        "user": user,
+        "token": access_token,
+        "refresh_token": refresh_token,
+        "is_new_user": is_new_user,
+    }
 
 
 @limiter.limit("20/minute", key_func=get_refresh_rate_limit_key)
