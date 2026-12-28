@@ -252,11 +252,11 @@ async def admin_approve_vehicle(
     profile.verified_by = admin_uuid
 
     audit_repo = AuditLogRepository(session)
-    await audit_repo.log(
+    await audit_repo.create_log(
         actor_id=admin_uuid,
         action="admin.vehicle.approve",
         target_entity="driver_profile",
-        target_id=str(profile.id),
+        target_id=profile.id,
         details={"user_id": str(target_uuid), "plate_number": profile.plate_number},
     )
     await session.commit()
@@ -300,11 +300,11 @@ async def admin_reject_vehicle(
         avail.status = "offline"
 
     audit_repo = AuditLogRepository(session)
-    await audit_repo.log(
+    await audit_repo.create_log(
         actor_id=admin_uuid,
         action="admin.vehicle.reject",
         target_entity="driver_profile",
-        target_id=str(profile.id),
+        target_id=profile.id,
         details={"user_id": str(target_uuid), "plate_number": profile.plate_number, "reason": reason},
     )
     await session.commit()
@@ -438,11 +438,11 @@ async def admin_ban_user(
         avail.status = "offline"
 
     audit_repo = AuditLogRepository(session)
-    await audit_repo.log(
+    await audit_repo.create_log(
         actor_id=admin_uuid,
         action="admin.user.ban",
         target_entity="user",
-        target_id=str(target_uuid),
+        target_id=target_uuid,
         details={"reason": reason},
     )
     await session.commit()
@@ -467,11 +467,11 @@ async def admin_unban_user(
     user.ban_reason = None
 
     audit_repo = AuditLogRepository(session)
-    await audit_repo.log(
+    await audit_repo.create_log(
         actor_id=admin_uuid,
         action="admin.user.unban",
         target_entity="user",
-        target_id=str(target_uuid),
+        target_id=target_uuid,
         details={},
     )
     await session.commit()
@@ -504,11 +504,11 @@ async def admin_set_user_role(
     user.active_role = new_role
 
     audit_repo = AuditLogRepository(session)
-    await audit_repo.log(
+    await audit_repo.create_log(
         actor_id=admin_uuid,
         action="admin.user.set_role",
         target_entity="user",
-        target_id=str(target_uuid),
+        target_id=target_uuid,
         details={"role": new_role},
     )
     await session.commit()
@@ -737,11 +737,11 @@ async def admin_toggle_store(
         raise HTTPException(status_code=404, detail="Comercio no encontrado")
     store.is_active = not bool(store.is_active)
     audit_repo = AuditLogRepository(session)
-    await audit_repo.log(
+    await audit_repo.create_log(
         actor_id=admin_uuid,
         action="admin.store.toggle_active",
         target_entity="store",
-        target_id=str(sid),
+        target_id=sid,
         details={"is_active": store.is_active},
     )
     await session.commit()
@@ -808,7 +808,7 @@ async def admin_audit_logs(
                 "actor_id": str(log.actor_id) if log.actor_id else None,
                 "action": log.action,
                 "target_entity": log.target_entity,
-                "target_id": log.target_id,
+                "target_id": str(log.target_id) if log.target_id else None,
                 "details": log.details,
                 "result": log.result,
                 "created_at": _iso(log.created_at),
